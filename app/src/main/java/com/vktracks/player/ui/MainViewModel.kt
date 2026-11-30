@@ -16,6 +16,7 @@ import com.vktracks.player.data.api.LrclibApiClient
 import com.vktracks.player.data.api.TrackMetadataMatcher
 import com.vktracks.player.data.api.VkApiClient
 import com.vktracks.player.data.api.VkAuthManager
+import com.vktracks.player.data.cache.CachePlaylistWorker
 import com.vktracks.player.data.cache.MediaCacheManager
 import com.vktracks.player.audio.EqualizerPreset
 import com.vktracks.player.audio.EqualizerPresets
@@ -23,11 +24,16 @@ import com.vktracks.player.data.downloader.PendingDownloadWorker
 import com.vktracks.player.data.downloader.TrackDownloader
 import com.vktracks.player.data.settings.PlayerSettingsManager
 import com.vktracks.player.data.local.AppDatabase
+import com.vktracks.player.data.local.CachedPlaylistEntity
+import com.vktracks.player.data.local.CachedPlaylistTrackEntity
 import com.vktracks.player.data.local.LyricsEntity
 import com.vktracks.player.data.local.PlaylistCoverEntity
 import com.vktracks.player.data.local.TrackEntity
+import com.vktracks.player.data.local.toEntityPreserveDefaults
 import com.vktracks.player.data.local.toLyrics
 import com.vktracks.player.data.local.toPendingDownload
+import com.vktracks.player.data.local.toPlaylist
+import com.vktracks.player.data.local.toTrack
 import com.vktracks.player.data.model.AppUpdateInfo
 import com.vktracks.player.data.model.Artist
 import com.vktracks.player.data.model.ArtistDetail
@@ -225,6 +231,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // Кэш-менеджер потоков (VKX & Murglar)
     val cacheManager = MediaCacheManager.getInstance(application)
+
+    // Внутренний оффлайн-кеш (плейлисты и закреплённые треки)
+    val offlinePlaylists: StateFlow<List<Playlist>> = database.offlineDao().observeCachedPlaylists()
+        .map { list -> list.map { it.toPlaylist() } }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    val cachedTracks: StateFlow<List<Track>> = database.offlineDao().observeCachedTracks()
+        .map { entities ->
+            val staleIds = mutableListOf<String>()
+            val valid = entities.mapNotNull { entity ->
+                if (cacheManager.isTrackPinned(entity.id)) {
+                    entity.toTrack().copy(isCached = true)
+                } else {
+                    staleIds.add(entity.id)
+                    null
+                }
+            }
+            for (staleId in staleIds) {
+                try {
+                    database.offlineDao().markTrackCached(staleId, false, 0L)
+                } catch (_: Exception) {}
+            }
+            valid
+        }
+        .flowOn(Dispatchers.IO)
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    val cachedTrackIds: StateFlow<Set<String>> = cachedTracks
+        .map { list -> list.map { it.fullId }.toSet() }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Lazily, emptySet())
+
+    val offlineTracks: StateFlow<List<Track>> = combine(downloadedTracks, cachedTracks) { downloaded, cached ->
+        val map = LinkedHashMap<String, Track>()
+        val cachedIds = cached.map { it.fullId }.toHashSet()
+        for (d in downloaded) {
+            map[d.fullId] = if (cachedIds.contains(d.fullId)) d.copy(isCached = true) else d
+        }
+        for (c in cached) {
+            if (!map.containsKey(c.fullId)) {
+                map[c.fullId] = c
+            }
+        }
+        map.values.toList()
+    }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    val cachingPlaylistProgress: StateFlow<Map<String, Pair<Int, Int>>> = CachePlaylistWorker.progressFlow
+    val isWaitingForNetwork: StateFlow<Boolean> = PlaybackService.isWaitingForNetwork
+
     private val _cacheSizeDisplay = MutableStateFlow(cacheManager.getFormattedCacheSize())
     val cacheSizeDisplay: StateFlow<String> = _cacheSizeDisplay.asStateFlow()
     private val _isCacheEnabled = MutableStateFlow(cacheManager.isCacheEnabled())
@@ -365,11 +424,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             if (database.pendingDownloadDao().getAllPending().isNotEmpty()) {
                                 PendingDownloadWorker.enqueue(getApplication())
                             }
+                            if (database.offlineDao().getCachedPlaylistsList().isNotEmpty()) {
+                                CachePlaylistWorker.enqueue(getApplication())
+                            }
                         } catch (_: Exception) {}
                     }
                 } else {
                     clearSessionState()
                 }
+            }
+        }
+
+        // Уведомление пользователя при переходе плеера в ожидание сети в дороге
+        var wasWaitingNetwork = false
+        viewModelScope.launch {
+            isWaitingForNetwork.collect { waiting ->
+                if (waiting && !wasWaitingNetwork) {
+                    showToast("Потеряна связь — воспроизведение продолжится при появлении сети")
+                }
+                wasWaitingNetwork = waiting
             }
         }
 
@@ -922,6 +995,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
+            val offlineList = withContext(Dispatchers.IO) {
+                try {
+                    database.offlineDao().getTracksForCachedPlaylist(playlist.fullId)
+                        .map { it.toTrack().copy(isCached = cacheManager.isTrackPinned(it.id) || it.isCached) }
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            }
+            if (_selectedPlaylistTracks.value.isEmpty() && offlineList.isNotEmpty()) {
+                _selectedPlaylistTracks.value = offlineList
+                _isLoadingPlaylistTracks.value = false
+            }
+
             try {
                 val tracks = apiClient.getPlaylistTracks(playlist.id, playlist.ownerId, playlist.accessKey, isAlbum = playlist.isAlbum)
                 if (tracks.isNotEmpty()) {
@@ -936,6 +1022,160 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 _isLoadingPlaylistTracks.value = false
             }
+        }
+    }
+
+    fun togglePlaylistCache(playlist: Playlist, tracks: List<Track>) {
+        val isCurrentlyCached = offlinePlaylists.value.any { it.fullId == playlist.fullId }
+        if (isCurrentlyCached) {
+            uncachePlaylist(playlist)
+        } else {
+            cachePlaylist(playlist, tracks)
+        }
+    }
+
+    fun cachePlaylist(playlist: Playlist, tracks: List<Track>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val targetTracks = if (tracks.isNotEmpty()) tracks else {
+                    apiClient.getPlaylistTracks(playlist.id, playlist.ownerId, playlist.accessKey, isAlbum = playlist.isAlbum)
+                }
+                if (targetTracks.isEmpty()) {
+                    showToast("В плейлисте нет треков для кеширования")
+                    return@launch
+                }
+
+                val offlineDao = database.offlineDao()
+                val existingCovers = try {
+                    database.playlistCoverDao().getAll().associate { it.playlistId to it.localCoverPath }
+                } catch (_: Exception) {
+                    emptyMap()
+                }
+                val localCover = existingCovers[playlist.fullId]
+                offlineDao.upsertCachedPlaylist(
+                    CachedPlaylistEntity(
+                        id = playlist.fullId,
+                        playlistId = playlist.id,
+                        ownerId = playlist.ownerId,
+                        title = playlist.title,
+                        description = playlist.description,
+                        coverUrl = playlist.coverUrl,
+                        localCoverPath = localCover,
+                        isAlbum = playlist.isAlbum,
+                        trackCount = targetTracks.size,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+
+                val refs = ArrayList<CachedPlaylistTrackEntity>(targetTracks.size)
+                targetTracks.forEachIndexed { idx, track ->
+                    val existing = database.trackDao().getTrackById(track.fullId)
+                    val entity = track.toEntityPreserveDefaults().copy(
+                        localFilePath = existing?.localFilePath ?: track.localFilePath,
+                        isDownloaded = existing?.isDownloaded ?: track.isLocal,
+                        lastPlayedTimestamp = existing?.lastPlayedTimestamp ?: 0L,
+                        isCached = existing?.isCached ?: track.isCached,
+                        cachedTimestamp = existing?.cachedTimestamp ?: 0L
+                    )
+                    database.trackDao().insertOrUpdate(entity)
+                    refs.add(CachedPlaylistTrackEntity(playlist.fullId, track.fullId, idx))
+                }
+                offlineDao.replacePlaylistTrackRefs(playlist.fullId, refs)
+
+                CachePlaylistWorker.enqueue(getApplication())
+                showToast("Плейлист «${playlist.title}» добавлен в оффлайн-кеш")
+            } catch (e: Exception) {
+                Log.w("MainViewModel", "Failed to queue playlist cache", e)
+                showToast("Не удалось поставить плейлист в кеш")
+            }
+        }
+    }
+
+    fun uncachePlaylist(playlist: Playlist) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val offlineDao = database.offlineDao()
+                val trackIds = offlineDao.getPlaylistTrackIds(playlist.fullId)
+                offlineDao.deletePlaylistTrackRefs(playlist.fullId)
+                offlineDao.deleteCachedPlaylist(playlist.fullId)
+                for (trackId in trackIds) {
+                    if (offlineDao.countPlaylistReferences(trackId) == 0) {
+                        cacheManager.unpinTrack(trackId)
+                        offlineDao.markTrackCached(trackId, false, 0L)
+                    }
+                }
+                refreshCacheSize()
+                showToast("Плейлист «${playlist.title}» удалён из оффлайн-кеша")
+            } catch (e: Exception) {
+                Log.w("MainViewModel", "Failed to uncache playlist", e)
+            }
+        }
+    }
+
+    fun toggleTrackCache(track: Track) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val isPinned = cachedTrackIds.value.contains(track.fullId) || cacheManager.isTrackPinned(track.fullId)
+            if (isPinned) {
+                cacheManager.unpinTrack(track.fullId)
+                database.offlineDao().markTrackCached(track.fullId, false, 0L)
+                refreshCacheSize()
+                showToast("Удалено из оффлайн-кеша: ${track.title}")
+                return@launch
+            }
+            if (track.isRestricted) {
+                showToast("Кеширование недоступно: ${track.displayRestriction}")
+                return@launch
+            }
+
+            var target = track
+            if (target.streamUrl.isEmpty() && !target.isLocal) {
+                target = apiClient.resolveTrack(target)
+                if (target.streamUrl.isEmpty() || target.isRestricted) {
+                    showToast("Не удалось получить поток трека")
+                    return@launch
+                }
+            }
+            showToast("Кеширование: ${target.artist} — ${target.title}")
+            val existing = database.trackDao().getTrackById(target.fullId)
+            val entity = target.toEntityPreserveDefaults().copy(
+                localFilePath = existing?.localFilePath ?: target.localFilePath,
+                isDownloaded = existing?.isDownloaded ?: target.isLocal,
+                lastPlayedTimestamp = existing?.lastPlayedTimestamp ?: 0L,
+                isCached = existing?.isCached ?: false,
+                cachedTimestamp = existing?.cachedTimestamp ?: 0L
+            )
+            database.trackDao().insertOrUpdate(entity)
+            val ok = cacheManager.pinTrack(target)
+            if (ok) {
+                database.offlineDao().markTrackCached(target.fullId, true, System.currentTimeMillis())
+                refreshCacheSize()
+                showToast("Сохранено в оффлайн: ${target.title}")
+            } else {
+                showToast("Не удалось закешировать трек")
+            }
+        }
+    }
+
+    fun removeOfflineTracks(tracks: List<Track>) {
+        if (tracks.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            var count = 0
+            val dlIds = downloadedTrackIds.value
+            val cachedIds = cachedTrackIds.value
+            for (track in tracks) {
+                var removed = false
+                if (dlIds.contains(track.fullId) || track.isLocal) {
+                    if (downloader.deleteDownloadedTrack(track)) removed = true
+                }
+                if (cachedIds.contains(track.fullId) || cacheManager.isTrackPinned(track.fullId)) {
+                    cacheManager.unpinTrack(track.fullId)
+                    database.offlineDao().markTrackCached(track.fullId, false, 0L)
+                    removed = true
+                }
+                if (removed) count++
+            }
+            refreshCacheSize()
+            showToast("Удалено $count треков из оффлайна")
         }
     }
 
@@ -1244,9 +1484,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            var currentTrackToPlay = track
-            // Если нет ссылки на поток (например, трек из расширенного поиска), резолвим ссылку
-            if (currentTrackToPlay.streamUrl.isEmpty() && !currentTrackToPlay.isLocal) {
+            val cachedIds = cachedTrackIds.value
+            var currentTrackToPlay = if (!track.isCached && (cachedIds.contains(track.fullId) || cacheManager.isTrackFullyCached(track.fullId))) {
+                track.copy(isCached = true)
+            } else {
+                track
+            }
+            // Если нет ссылки на поток и трек не закеширован, резолвим ссылку
+            if (currentTrackToPlay.streamUrl.isEmpty() && !currentTrackToPlay.isLocal && !currentTrackToPlay.isCached) {
                 currentTrackToPlay = apiClient.resolveTrack(currentTrackToPlay)
             }
             if (!PlaybackService.isTrackPlayable(currentTrackToPlay)) {
@@ -1254,7 +1499,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 showToast("Не удалось получить аудиопоток трека")
                 return@launch
             }
-            val updatedQueue = if (currentTrackToPlay === track) queue else queue.map { if (it.fullId == currentTrackToPlay.fullId) currentTrackToPlay else it }
+            val updatedQueue = queue.map { item ->
+                when {
+                    item.fullId == currentTrackToPlay.fullId -> currentTrackToPlay
+                    !item.isCached && cachedIds.contains(item.fullId) -> item.copy(isCached = true)
+                    else -> item
+                }
+            }
             val index = updatedQueue.indexOfFirst { it.fullId == currentTrackToPlay.fullId }.coerceAtLeast(0)
 
             // Моментальный запуск воспроизведения без задержек
@@ -1494,23 +1745,5 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         radioMetadataJob?.cancel()
         studio21WebSocket?.close(1000, "ViewModel cleared")
         studio21WebSocket = null
-    }
-
-    private fun TrackEntity.toTrack(): Track {
-        return Track(
-            id = this.trackId,
-            ownerId = this.ownerId,
-            title = this.title,
-            artist = this.artist,
-            duration = this.duration,
-            streamUrl = this.streamUrl,
-            coverUrl = this.coverUrl,
-            albumTitle = this.albumTitle,
-            isExplicit = this.isExplicit,
-            lyricsId = this.lyricsId,
-            accessKey = this.accessKey,
-            isLiked = this.isLiked,
-            localFilePath = this.localFilePath
-        )
     }
 }

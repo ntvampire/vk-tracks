@@ -40,6 +40,8 @@ fun TrackContextMenuBottomSheet(
     onCreateNewPlaylist: (String, String) -> Unit,
     isDownloaded: Boolean = false,
     onDownloadClick: (() -> Unit)? = null,
+    isCached: Boolean = false,
+    onToggleCacheClick: (() -> Unit)? = null,
     currentPlaylist: Playlist? = null,
     onRemoveFromPlaylist: ((Playlist, Track) -> Unit)? = null
 ) {
@@ -147,6 +149,19 @@ fun TrackContextMenuBottomSheet(
                     iconTint = if (isTrackSaved) AppleRed else MaterialTheme.colorScheme.onSurfaceVariant,
                     onClick = {
                         onDownloadClick()
+                        onDismiss()
+                    }
+                )
+            }
+
+            // 1b. Кешировать в оффлайн / Удалить из оффлайн-кеша
+            if (onToggleCacheClick != null && !track.isLocal && track.duration > 0) {
+                ContextMenuActionItem(
+                    icon = Icons.Default.OfflinePin,
+                    title = if (isCached) "Удалить из оффлайн-кеша" else "Кешировать в оффлайн",
+                    iconTint = if (isCached) AppleRed else MaterialTheme.colorScheme.onSurfaceVariant,
+                    onClick = {
+                        onToggleCacheClick()
                         onDismiss()
                     }
                 )

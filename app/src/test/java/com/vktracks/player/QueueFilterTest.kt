@@ -15,7 +15,8 @@ class QueueFilterTest {
         streamUrl: String = "https://example.com/$id.mp3",
         duration: Int = 180,
         localFilePath: String? = null,
-        restriction: TrackRestriction = TrackRestriction.NONE
+        restriction: TrackRestriction = TrackRestriction.NONE,
+        isCached: Boolean = false
     ) = Track(
         id = id,
         ownerId = 1L,
@@ -24,18 +25,22 @@ class QueueFilterTest {
         duration = duration,
         streamUrl = streamUrl,
         localFilePath = localFilePath,
-        restriction = restriction
+        restriction = restriction,
+        isCached = isCached
     )
 
     @Test
-    fun isTrackPlayableAllowsRemoteLocalAndRadioTracks() {
+    fun isTrackPlayableAllowsRemoteLocalCachedAndRadioTracks() {
         val remote = track(id = 1L)
         val local = track(id = 2L, streamUrl = "", localFilePath = "/storage/emulated/0/Music/2.mp3")
         val radio = track(id = 3L, streamUrl = "https://radio.example.com/live", duration = 0)
+        val cachedOffline = track(id = 4L, streamUrl = "", isCached = true)
 
         assertTrue(PlaybackService.isTrackPlayable(remote))
         assertTrue(PlaybackService.isTrackPlayable(local))
         assertTrue(PlaybackService.isTrackPlayable(radio))
+        assertFalse(cachedOffline.isRestricted)
+        assertTrue(PlaybackService.isTrackPlayable(cachedOffline))
     }
 
     @Test

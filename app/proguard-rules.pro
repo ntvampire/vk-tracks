@@ -28,3 +28,6 @@
 -keep class com.vktracks.player.data.downloader.PendingDownloadWorker {
     <init>(...);
 }
+-keep class com.vktracks.player.data.cache.CachePlaylistWorker {
+    <init>(...);
+}

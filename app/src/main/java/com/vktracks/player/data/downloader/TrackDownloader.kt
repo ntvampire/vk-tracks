@@ -161,7 +161,8 @@ class TrackDownloader(
             val savedPath = saveToStorage(tempFile, fileName, effectiveSubfolder, track)
             partFile?.delete()
 
-            // 5. Сохраняем в локальную базу данных Room и убираем из очереди докачки
+            // 5. Сохраняем в локальную базу данных Room (сохраняя флаг оффлайн-кеша и историю)
+            val existing = try { database.trackDao().getTrackById(track.fullId) } catch (_: Exception) { null }
             val entity = TrackEntity(
                 id = track.fullId,
                 trackId = track.id,
@@ -177,7 +178,10 @@ class TrackDownloader(
                 accessKey = track.accessKey,
                 isLiked = track.isLiked,
                 localFilePath = savedPath,
-                isDownloaded = true
+                isDownloaded = true,
+                lastPlayedTimestamp = existing?.lastPlayedTimestamp ?: 0L,
+                isCached = existing?.isCached ?: track.isCached,
+                cachedTimestamp = existing?.cachedTimestamp ?: 0L
             )
             database.trackDao().insertOrUpdate(entity)
             try {

@@ -556,7 +556,7 @@ fun SettingsScreen(
                         SettingsItem(
                             icon = Icons.Default.DeleteOutline,
                             title = "Очистить кэш треков",
-                            subtitle = "Удалить все кэшированные аудиозаписи",
+                            subtitle = "Удалить временный потоковый кэш (оффлайн-плейлисты сохранятся)",
                             onClick = {
                                 onClearCache()
                                 Toast.makeText(context, "Кэш треков очищен", Toast.LENGTH_SHORT).show()

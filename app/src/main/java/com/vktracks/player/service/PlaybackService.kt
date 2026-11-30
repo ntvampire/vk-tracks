@@ -12,6 +12,10 @@ import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.audiofx.AudioEffect
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -23,6 +27,7 @@ import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.MimeTypes
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -30,6 +35,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.extractor.DefaultExtractorsFactory
 import com.vktracks.player.audio.EqualizerAudioProcessor
 import com.vktracks.player.data.cache.MediaCacheManager
@@ -92,6 +98,8 @@ class PlaybackService : MediaLibraryService() {
     private var bluetoothResumeJob: Job? = null
     private var fadeJob: Job? = null
     private var errorRecoveryJob: Job? = null
+    private var preloadJob: Job? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var consecutiveErrorCount: Int = 0
     private var lastRefreshedErrorTrackId: String? = null
     private val equalizerProcessor = EqualizerAudioProcessor()
@@ -359,7 +367,7 @@ class PlaybackService : MediaLibraryService() {
                     serviceScope.launch(Dispatchers.IO) {
                         try {
                             val db = AppDatabase.getInstance(applicationContext)
-                            val downloaded = db.trackDao().getDownloadedTracksList()
+                            val downloaded = db.offlineDao().getAllOfflineTracksList()
                             val mediaItems = downloaded.map { entity ->
                                 MediaItem.Builder()
                                     .setMediaId("TRACK_${entity.id}")
@@ -716,16 +724,24 @@ class PlaybackService : MediaLibraryService() {
         val mediaSourceFactory = DefaultMediaSourceFactory(this, extractorsFactory)
             .setDataSourceFactory(cacheManager.getDataSourceFactory())
 
-        // Адаптивный LoadControl для живых потоков радио и треков:
-        // Устраняет спотыкания (buffer underrun) и буферные задержки
+        // Опережающая буферизация в RAM (по образцу VKX):
+        // выкачиваем текущий трек целиком + держим 30с обратного буфера при просадках сети в дороге
+        val allocator = DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE)
+        val targetBufferBytes = minOf(
+            (Runtime.getRuntime().maxMemory() / 8L).toInt().coerceAtLeast(16 * 1024 * 1024),
+            48 * 1024 * 1024
+        )
         val loadControl = DefaultLoadControl.Builder()
+            .setAllocator(allocator)
             .setBufferDurationsMs(
-                /* minBufferMs = */ 15_000,
-                /* maxBufferMs = */ 50_000,
+                /* minBufferMs = */ 30_000,
+                /* maxBufferMs = */ 300_000,
                 /* bufferForPlaybackMs = */ 1_500,
                 /* bufferForPlaybackAfterRebufferMs = */ 2_500
             )
-            .setPrioritizeTimeOverSizeThresholds(true)
+            .setTargetBufferBytes(targetBufferBytes)
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .setBackBuffer(/* backBufferDurationMs = */ 30_000, /* retainBackBufferFromKeyframe = */ true)
             .build()
 
         val renderersFactory = object : DefaultRenderersFactory(this) {
@@ -877,6 +893,7 @@ class PlaybackService : MediaLibraryService() {
                         loadArtworkAsync(track)
                         updateNotificationLikeButton()
                         saveQueueState()
+                        scheduleNextTrackPreload()
                     }
                 } catch (e: Exception) {
                     android.util.Log.e("PlaybackService", "Error in onMediaItemTransition", e)
@@ -887,7 +904,10 @@ class PlaybackService : MediaLibraryService() {
                 if (playbackState == Player.STATE_READY) {
                     consecutiveErrorCount = 0
                     lastRefreshedErrorTrackId = null
+                    _isWaitingForNetwork.value = false
+                    unregisterNetworkCallback()
                     _durationMs.value = player.duration.coerceAtLeast(0)
+                    scheduleNextTrackPreload()
                 }
             }
 
@@ -919,9 +939,9 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
 
-            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+            override fun onPlayerError(error: PlaybackException) {
                 android.util.Log.e("PlaybackService", "ExoPlayer error: ${error.errorCodeName} (${error.errorCode}) - ${error.message}", error)
-                recoverFromPlaybackError()
+                recoverFromPlaybackError(error)
             }
         })
 
@@ -941,6 +961,10 @@ class PlaybackService : MediaLibraryService() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         try {
             saveQueueState(sync = true)
+            unregisterNetworkCallback()
+            _isWaitingForNetwork.value = false
+            preloadJob?.cancel()
+            errorRecoveryJob?.cancel()
             progressJob?.cancel()
             artworkJob?.cancel()
             historyJob?.cancel()
@@ -975,7 +999,10 @@ class PlaybackService : MediaLibraryService() {
         }
         bluetoothResumeJob?.cancel()
         fadeJob?.cancel()
+        preloadJob?.cancel()
         errorRecoveryJob?.cancel()
+        unregisterNetworkCallback()
+        _isWaitingForNetwork.value = false
         progressJob?.cancel()
         artworkJob?.cancel()
         historyJob?.cancel()
@@ -990,27 +1017,146 @@ class PlaybackService : MediaLibraryService() {
         super.onDestroy()
     }
 
-    private fun recoverFromPlaybackError() {
+    private fun isNetworkAvailable(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+            val active = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(active) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun isNetworkIoError(error: PlaybackException): Boolean {
+        return when (error.errorCode) {
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+            PlaybackException.ERROR_CODE_TIMEOUT -> true
+            else -> false
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {}
+    }
+
+    private fun waitForNetworkAndResume(targetIndex: Int, resumePosMs: Long, targetTrack: Track?) {
+        unregisterNetworkCallback()
+        _isWaitingForNetwork.value = true
+        player.playWhenReady = false
+
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                serviceScope.launch(Dispatchers.Main) {
+                    if (networkCallback == null) return@launch
+                    unregisterNetworkCallback()
+                    _isWaitingForNetwork.value = false
+
+                    if (targetIndex !in currentQueue.indices) return@launch
+                    val curTrack = currentQueue[targetIndex]
+                    if (targetTrack != null && curTrack.fullId != targetTrack.fullId) return@launch
+                    if (player.currentMediaItemIndex != targetIndex) return@launch
+
+                    if (!curTrack.isLocal && !curTrack.isCached && curTrack.duration > 0) {
+                        val refreshed = withContext(Dispatchers.IO) {
+                            try {
+                                NetworkModule.getVkApiClient(applicationContext)
+                                    .resolveTrack(curTrack.copy(streamUrl = ""))
+                            } catch (_: Exception) {
+                                null
+                            }
+                        }
+                        if (refreshed != null && !refreshed.isRestricted && refreshed.streamUrl.isNotEmpty() &&
+                            player.currentMediaItemIndex == targetIndex
+                        ) {
+                            val updatedList = currentQueue.toMutableList()
+                            if (targetIndex in updatedList.indices && updatedList[targetIndex].fullId == curTrack.fullId) {
+                                updatedList[targetIndex] = refreshed
+                                currentQueue = updatedList
+                                _currentQueueFlow.value = updatedList
+                            }
+                            player.replaceMediaItem(targetIndex, buildMediaItem(refreshed))
+                        }
+                    }
+
+                    player.seekTo(targetIndex, resumePosMs)
+                    player.prepare()
+                    player.play()
+                }
+            }
+        }
+        networkCallback = cb
+        try {
+            cm.registerNetworkCallback(request, cb)
+        } catch (e: Exception) {
+            android.util.Log.w("PlaybackService", "Failed to register network callback", e)
+            networkCallback = null
+        }
+    }
+
+    private fun scheduleNextTrackPreload() {
+        preloadJob?.cancel()
+        preloadJob = serviceScope.launch(Dispatchers.Main) {
+            delay(2000L)
+            if (!player.hasNextMediaItem()) return@launch
+            val nextIdx = player.nextMediaItemIndex
+            val nextTrack = currentQueue.getOrNull(nextIdx) ?: return@launch
+            if (!isNetworkAvailable()) return@launch
+            withContext(Dispatchers.IO) {
+                try {
+                    MediaCacheManager.getInstance(applicationContext).preloadTrack(nextTrack)
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun recoverFromPlaybackError(error: PlaybackException) {
         val queueSnapshot = currentQueue
         if (queueSnapshot.isEmpty() || player.mediaItemCount == 0) return
 
         val curIdx = player.currentMediaItemIndex
+        val resumePosMs = player.currentPosition.coerceAtLeast(0L)
         val failedTrack = queueSnapshot.getOrNull(curIdx)
 
         errorRecoveryJob?.cancel()
         errorRecoveryJob = serviceScope.launch(Dispatchers.Main) {
-            // 1. Попытка обновить streamUrl трека VK (на случай истечения подписи или временной ошибки)
+            // 1. При потере интернета НЕ переключаем подряд все треки — ставим на ожидание сети и возобновляем с той же позиции
+            if (failedTrack != null && !failedTrack.isLocal && (!isNetworkAvailable() || isNetworkIoError(error))) {
+                if (!isNetworkAvailable()) {
+                    waitForNetworkAndResume(curIdx, resumePosMs, failedTrack)
+                    return@launch
+                }
+                // Кратковременный сбой на дороге: даём сети 1.5с стабилизироваться и пробуем восстановить текущий трек
+                delay(1500L)
+                if (!isNetworkAvailable()) {
+                    waitForNetworkAndResume(curIdx, resumePosMs, failedTrack)
+                    return@launch
+                }
+            }
+
+            // 2. Попытка обновить streamUrl трека VK (на случай истечения подписи или временной ошибки 403/404)
             if (failedTrack != null && !failedTrack.isLocal && failedTrack.duration > 0 && lastRefreshedErrorTrackId != failedTrack.fullId) {
                 lastRefreshedErrorTrackId = failedTrack.fullId
                 val refreshed = withContext(Dispatchers.IO) {
                     try {
-                        NetworkModule.getVkApiClient(applicationContext).resolveTrack(failedTrack)
+                        NetworkModule.getVkApiClient(applicationContext).resolveTrack(failedTrack.copy(streamUrl = ""))
                     } catch (_: Exception) {
                         null
                     }
                 }
                 if (refreshed != null && !refreshed.isRestricted && refreshed.streamUrl.isNotEmpty() &&
-                    refreshed.streamUrl != failedTrack.streamUrl &&
                     player.currentMediaItemIndex == curIdx
                 ) {
                     val updatedList = currentQueue.toMutableList()
@@ -1020,13 +1166,19 @@ class PlaybackService : MediaLibraryService() {
                         _currentQueueFlow.value = updatedList
                     }
                     player.replaceMediaItem(curIdx, buildMediaItem(refreshed))
+                    player.seekTo(curIdx, resumePosMs)
                     player.prepare()
                     player.play()
                     return@launch
                 }
             }
 
-            // 2. Автоматический переход к следующему доступному треку в очереди (с ограничением подряд идущих сбоев)
+            if (!isNetworkAvailable()) {
+                waitForNetworkAndResume(curIdx, resumePosMs, failedTrack)
+                return@launch
+            }
+
+            // 3. Если сеть есть, но сам трек недоступен — пропускаем к следующему (с ограничением подряд идущих сбоев)
             consecutiveErrorCount++
             val maxRetries = minOf(currentQueue.size, 5).coerceAtLeast(1)
             if (consecutiveErrorCount <= maxRetries && currentQueue.size > 1 && player.hasNextMediaItem()) {
@@ -1050,6 +1202,9 @@ class PlaybackService : MediaLibraryService() {
     fun playQueue(tracks: List<Track>, startIndex: Int = 0) {
         if (tracks.isEmpty()) return
         errorRecoveryJob?.cancel()
+        preloadJob?.cancel()
+        unregisterNetworkCallback()
+        _isWaitingForNetwork.value = false
         consecutiveErrorCount = 0
         lastRefreshedErrorTrackId = null
 
@@ -1111,10 +1266,20 @@ class PlaybackService : MediaLibraryService() {
     }
 
     fun buildMediaItem(track: Track, fallbackStreamUrl: String = ""): MediaItem {
+        val cacheManager = MediaCacheManager.getInstance(this)
+        val pinnedHlsFile = if (!track.isLocal) cacheManager.getPinnedHlsFile(track.fullId) else null
+        val isFullyCached = !track.isLocal && cacheManager.isTrackFullyCached(track.fullId)
+        val isLive = track.duration == 0 ||
+            cacheManager.isLiveStreamUri(track.streamUrl) ||
+            cacheManager.isLiveStreamUri(fallbackStreamUrl)
+
         val uri = when {
             track.isLocal && !track.localFilePath.isNullOrEmpty() -> Uri.parse(track.localFilePath)
+            pinnedHlsFile != null -> Uri.fromFile(pinnedHlsFile)
+            isFullyCached && (track.streamUrl.isEmpty() || !isNetworkAvailable()) -> MediaCacheManager.offlineUri(track.fullId)
             track.streamUrl.isNotEmpty() -> Uri.parse(track.streamUrl)
             fallbackStreamUrl.isNotEmpty() -> Uri.parse(fallbackStreamUrl)
+            track.isCached -> MediaCacheManager.offlineUri(track.fullId)
             else -> Uri.EMPTY
         }
 
@@ -1126,13 +1291,19 @@ class PlaybackService : MediaLibraryService() {
             .setArtworkUri(track.coverUrl?.let { Uri.parse(it) })
             .build()
 
+        val uriStr = uri.toString()
+        val isHls = uriStr.contains(".m3u8", ignoreCase = true)
         val builder = MediaItem.Builder()
             .setMediaId(track.fullId)
             .setUri(uri)
             .setMediaMetadata(metadata)
 
-        val uriStr = uri.toString()
-        if (track.duration == 0 || MediaCacheManager.getInstance(this).isLiveStreamUri(uriStr)) {
+        // Стабильный ключ кеша по ID трека (а не по протухающему URL с подписью ВК)
+        if (!track.isLocal && pinnedHlsFile == null && !isLive && !isHls && uri != Uri.EMPTY) {
+            builder.setCustomCacheKey(track.fullId)
+        }
+
+        if (isLive) {
             // Прямой эфир радио: фиксируем скорость 1.0x (запрет time-stretching артефактов / скрипов)
             builder.setLiveConfiguration(
                 MediaItem.LiveConfiguration.Builder()
@@ -1313,6 +1484,8 @@ class PlaybackService : MediaLibraryService() {
 
     fun softPlay(durationMs: Long = 150L) {
         errorRecoveryJob?.cancel()
+        unregisterNetworkCallback()
+        _isWaitingForNetwork.value = false
         if (player.playbackState == Player.STATE_IDLE || player.playerError != null) {
             player.prepare()
         }
@@ -1337,6 +1510,8 @@ class PlaybackService : MediaLibraryService() {
     }
 
     fun softPause(durationMs: Long = 150L) {
+        unregisterNetworkCallback()
+        _isWaitingForNetwork.value = false
         val settings = PlayerSettingsManager.getInstance(this)
         if (!settings.isSoftFadingEnabled) {
             player.pause()
@@ -1358,6 +1533,8 @@ class PlaybackService : MediaLibraryService() {
 
     fun playNext() {
         errorRecoveryJob?.cancel()
+        unregisterNetworkCallback()
+        _isWaitingForNetwork.value = false
         val hadErrorOrIdle = player.playbackState == Player.STATE_IDLE || player.playerError != null
         if (player.hasNextMediaItem()) {
             player.seekToNextMediaItem()
@@ -1370,6 +1547,8 @@ class PlaybackService : MediaLibraryService() {
 
     fun playPrevious() {
         errorRecoveryJob?.cancel()
+        unregisterNetworkCallback()
+        _isWaitingForNetwork.value = false
         val hadErrorOrIdle = player.playbackState == Player.STATE_IDLE || player.playerError != null
         if (player.currentPosition > 3000) {
             player.seekTo(0)
@@ -1570,6 +1749,7 @@ class PlaybackService : MediaLibraryService() {
             delay(3000) // Сохранять только если трек играет дольше 3 секунд (защита от частых скипов)
             try {
                 val db = AppDatabase.getInstance(applicationContext)
+                val existing = db.trackDao().getTrackById(track.fullId)
                 val entity = TrackEntity(
                     id = track.fullId,
                     trackId = track.id,
@@ -1577,16 +1757,18 @@ class PlaybackService : MediaLibraryService() {
                     title = track.title,
                     artist = track.artist,
                     duration = track.duration,
-                    streamUrl = track.streamUrl,
-                    coverUrl = track.coverUrl,
-                    albumTitle = track.albumTitle,
+                    streamUrl = track.streamUrl.ifEmpty { existing?.streamUrl ?: "" },
+                    coverUrl = track.coverUrl ?: existing?.coverUrl,
+                    albumTitle = track.albumTitle ?: existing?.albumTitle,
                     isExplicit = track.isExplicit,
-                    lyricsId = track.lyricsId,
-                    accessKey = track.accessKey,
+                    lyricsId = track.lyricsId ?: existing?.lyricsId,
+                    accessKey = track.accessKey ?: existing?.accessKey,
                     isLiked = track.isLiked,
-                    localFilePath = track.localFilePath,
-                    isDownloaded = track.isLocal,
-                    lastPlayedTimestamp = System.currentTimeMillis()
+                    localFilePath = existing?.localFilePath ?: track.localFilePath,
+                    isDownloaded = existing?.isDownloaded ?: track.isLocal,
+                    lastPlayedTimestamp = System.currentTimeMillis(),
+                    isCached = existing?.isCached ?: track.isCached,
+                    cachedTimestamp = existing?.cachedTimestamp ?: 0L
                 )
                 db.trackDao().insertOrUpdate(entity)
             } catch (_: Exception) {}
@@ -1626,6 +1808,7 @@ class PlaybackService : MediaLibraryService() {
                             put("localFilePath", track.localFilePath ?: "")
                             put("restrictionCode", track.restriction.code)
                             put("restrictionText", track.restrictionText ?: "")
+                            put("isCached", track.isCached)
                         }
                         jsonArray.put(obj)
                     }
@@ -1710,6 +1893,9 @@ class PlaybackService : MediaLibraryService() {
                     val localFilePath = obj.optString("localFilePath").takeIf { it.isNotEmpty() }
                     val restCode = obj.optInt("restrictionCode", 0)
                     val restText = obj.optString("restrictionText").takeIf { it.isNotEmpty() }
+                    val cacheManager = MediaCacheManager.getInstance(applicationContext)
+                    val isCachedFlag = obj.optBoolean("isCached", false) ||
+                        cacheManager.isTrackFullyCached("${ownerId}_${id}")
 
                     restored.add(
                         Track(
@@ -1727,7 +1913,8 @@ class PlaybackService : MediaLibraryService() {
                             isLiked = isLiked,
                             localFilePath = localFilePath,
                             restriction = TrackRestriction.from(restCode),
-                            restrictionText = restText
+                            restrictionText = restText,
+                            isCached = isCachedFlag
                         )
                     )
                 }
@@ -1736,11 +1923,11 @@ class PlaybackService : MediaLibraryService() {
                 val savedIndex = prefs.getInt("saved_queue_index", 0).coerceIn(0, restored.lastIndex)
                 val savedPos = prefs.getLong("saved_position_ms", 0L).coerceAtLeast(0L)
 
-                // Обновляем streamUrl текущего VK-трека на случай истечения подписи ссылки
+                // Обновляем streamUrl текущего VK-трека только если есть сеть и трек не закеширован оффлайн
                 var current = restored[savedIndex]
-                if (!current.isLocal && current.duration > 0) {
+                if (!current.isLocal && !current.isCached && current.duration > 0 && isNetworkAvailable()) {
                     val refreshed = try {
-                        NetworkModule.getVkApiClient(applicationContext).resolveTrack(current)
+                        NetworkModule.getVkApiClient(applicationContext).resolveTrack(current.copy(streamUrl = ""))
                     } catch (_: Exception) {
                         null
                     }
@@ -1822,7 +2009,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         fun isTrackPlayable(track: Track): Boolean {
-            return !track.isRestricted && (track.streamUrl.isNotEmpty() || track.isLocal)
+            return !track.isRestricted && (track.streamUrl.isNotEmpty() || track.isLocal || track.isCached)
         }
 
         fun filterPlayableTracks(tracks: List<Track>): List<Track> = tracks.filter { isTrackPlayable(it) }
@@ -1853,5 +2040,8 @@ class PlaybackService : MediaLibraryService() {
 
         private val _repeatMode = MutableStateFlow(Player.REPEAT_MODE_OFF)
         val repeatMode: StateFlow<Int> = _repeatMode.asStateFlow()
+
+        private val _isWaitingForNetwork = MutableStateFlow(false)
+        val isWaitingForNetwork: StateFlow<Boolean> = _isWaitingForNetwork.asStateFlow()
     }
 }

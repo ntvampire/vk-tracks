@@ -16,6 +16,7 @@ import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.OfflinePin
 import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.runtime.*
@@ -40,13 +41,16 @@ enum class LibraryTab(val title: String) {
     FAVORITES("Избранное"),
     PLAYLISTS("Плейлисты"),
     ALBUMS("Альбомы"),
-    DOWNLOADED("Скачанное")
+    OFFLINE("Оффлайн")
 }
 
 @Composable
 fun LibraryScreen(
     myTracks: List<Track>,
-    downloadedTracks: List<Track>,
+    offlineTracks: List<Track>,
+    offlinePlaylists: List<Playlist> = emptyList(),
+    cachedTrackIds: Set<String> = emptySet(),
+    cachingPlaylistProgress: Map<String, Pair<Int, Int>> = emptyMap(),
     historyTracks: List<Track>,
     playlists: List<Playlist>,
     currentTrack: Track?,
@@ -58,10 +62,11 @@ fun LibraryScreen(
     onLoadMoreTracks: () -> Unit = {},
     onTrackClick: (Track, List<Track>) -> Unit,
     onPlaylistClick: (Playlist) -> Unit,
+    onUncachePlaylistClick: ((Playlist) -> Unit)? = null,
     onLikeClick: (Track) -> Unit = {},
     onDownloadClick: (Track, String?) -> Unit,
     onBatchDownloadClick: ((List<Track>) -> Unit)? = null,
-    onBatchDeleteDownloadedClick: ((List<Track>) -> Unit)? = null,
+    onBatchDeleteOfflineClick: ((List<Track>) -> Unit)? = null,
     onBatchRemoveFavoritesClick: ((List<Track>) -> Unit)? = null,
     onBatchAddToPlaylistClick: ((Playlist, List<Track>) -> Unit)? = null,
     onLoginClick: () -> Unit,
@@ -136,7 +141,7 @@ fun LibraryScreen(
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (selectedTab == LibraryTab.FAVORITES || selectedTab == LibraryTab.DOWNLOADED) {
+                        if (selectedTab == LibraryTab.FAVORITES || selectedTab == LibraryTab.OFFLINE) {
                             TextButton(
                                 onClick = {
                                     isSelectionMode = !isSelectionMode
@@ -182,7 +187,7 @@ fun LibraryScreen(
                 }
             }
 
-        if (!isAuthorized && selectedTab != LibraryTab.DOWNLOADED) {
+        if (!isAuthorized && selectedTab != LibraryTab.OFFLINE) {
             item {
                 Box(
                     modifier = Modifier
@@ -335,40 +340,82 @@ fun LibraryScreen(
                         }
                     }
                 }
-                LibraryTab.DOWNLOADED -> {
-                    if (downloadedTracks.isEmpty()) {
+                LibraryTab.OFFLINE -> {
+                    if (offlinePlaylists.isEmpty() && offlineTracks.isEmpty()) {
                         item {
-                            EmptyLibraryMessage("Нет скачанных треков")
+                            EmptyLibraryMessage("Нет сохранённых оффлайн-треков и плейлистов")
                         }
                     } else {
-                        val currentFullId = currentTrack?.fullId
-                        val currentPlayingCover = currentTrack?.coverUrl
-
-                        itemsIndexed(downloadedTracks, key = { index, track -> "${track.fullId}_$index" }) { _, track ->
-                            val isCurrent = currentFullId == track.fullId
-                            val itemCover = resolvedCovers[track.fullId] ?: if (isCurrent) currentPlayingCover ?: track.coverUrl else track.coverUrl
-                            val isLiked = remember(track.fullId, likedTrackIds, track.isLiked) { likedTrackIds.contains(track.fullId) || track.isLiked }
-
-                            TrackItem(
-                                track = track,
-                                isCurrent = isCurrent,
-                                coverUrl = itemCover,
-                                onTrackClick = remember(track.fullId, downloadedTracks) { { onTrackClick(track, downloadedTracks) } },
-                                isLiked = isLiked,
-                                isDownloaded = true,
-                                onLikeClick = remember(track.fullId) { { onLikeClick(track) } },
-                                onDownloadClick = remember(track.fullId) { { onDownloadClick(track, null) } },
-                                onMoreClick = { onMoreTrackClick?.invoke(track) },
-                                isSelectionMode = isSelectionMode,
-                                isSelected = selectedTrackIds.contains(track.fullId),
-                                onToggleSelect = { selected ->
-                                    selectedTrackIds = if (selected) selectedTrackIds + track.fullId else selectedTrackIds - track.fullId
-                                },
-                                onLongClick = {
-                                    isSelectionMode = true
-                                    selectedTrackIds = selectedTrackIds + track.fullId
+                        if (offlinePlaylists.isNotEmpty()) {
+                            item {
+                                Text(
+                                    text = "Плейлисты в кеше (${offlinePlaylists.size})",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)
+                                )
+                            }
+                            items(offlinePlaylists, key = { "offline_pl_${it.fullId}" }) { playlist ->
+                                val prog = cachingPlaylistProgress[playlist.fullId]
+                                val sub = if (prog != null) {
+                                    "Кеширование: ${prog.first} из ${prog.second}"
+                                } else {
+                                    playlist.count.toTrackCountString()
                                 }
-                            )
+                                PlaylistListItem(
+                                    playlist = playlist,
+                                    subtitle = sub,
+                                    onClick = { onPlaylistClick(playlist) },
+                                    onTrailingActionClick = onUncachePlaylistClick?.let { cb -> { cb(playlist) } },
+                                    trailingIcon = Icons.Default.OfflinePin,
+                                    trailingTint = AppleRed
+                                )
+                            }
+                        }
+
+                        if (offlineTracks.isNotEmpty()) {
+                            item {
+                                Text(
+                                    text = "Треки (${offlineTracks.size})",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)
+                                )
+                            }
+                            val currentFullId = currentTrack?.fullId
+                            val currentPlayingCover = currentTrack?.coverUrl
+
+                            itemsIndexed(offlineTracks, key = { index, track -> "offline_${track.fullId}_$index" }) { _, track ->
+                                val isCurrent = currentFullId == track.fullId
+                                val itemCover = resolvedCovers[track.fullId] ?: if (isCurrent) currentPlayingCover ?: track.coverUrl else track.coverUrl
+                                val isLiked = remember(track.fullId, likedTrackIds, track.isLiked) { likedTrackIds.contains(track.fullId) || track.isLiked }
+                                val isSavedOffline = remember(track.fullId, downloadedTrackIds, cachedTrackIds, track.isLocal, track.isCached) {
+                                    downloadedTrackIds.contains(track.fullId) || cachedTrackIds.contains(track.fullId) || track.isLocal || track.isCached
+                                }
+
+                                TrackItem(
+                                    track = track,
+                                    isCurrent = isCurrent,
+                                    coverUrl = itemCover,
+                                    onTrackClick = remember(track.fullId, offlineTracks) { { onTrackClick(track, offlineTracks) } },
+                                    isLiked = isLiked,
+                                    isDownloaded = isSavedOffline,
+                                    onLikeClick = remember(track.fullId) { { onLikeClick(track) } },
+                                    onDownloadClick = remember(track.fullId) { { onDownloadClick(track, null) } },
+                                    onMoreClick = { onMoreTrackClick?.invoke(track) },
+                                    isSelectionMode = isSelectionMode,
+                                    isSelected = selectedTrackIds.contains(track.fullId),
+                                    onToggleSelect = { selected ->
+                                        selectedTrackIds = if (selected) selectedTrackIds + track.fullId else selectedTrackIds - track.fullId
+                                    },
+                                    onLongClick = {
+                                        isSelectionMode = true
+                                        selectedTrackIds = selectedTrackIds + track.fullId
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -378,7 +425,7 @@ fun LibraryScreen(
 
         // Плавающая панель пакетных действий
         if (isSelectionMode) {
-            val currentTracksList = if (selectedTab == LibraryTab.FAVORITES) myTracks else downloadedTracks
+            val currentTracksList = if (selectedTab == LibraryTab.FAVORITES) myTracks else offlineTracks
             val selectedTracks = remember(currentTracksList, selectedTrackIds) {
                 currentTracksList.filter { selectedTrackIds.contains(it.fullId) }
             }
@@ -450,7 +497,7 @@ fun LibraryScreen(
                                 if (selectedTab == LibraryTab.FAVORITES) {
                                     onBatchRemoveFavoritesClick?.invoke(selectedTracks)
                                 } else {
-                                    onBatchDeleteDownloadedClick?.invoke(selectedTracks)
+                                    onBatchDeleteOfflineClick?.invoke(selectedTracks)
                                 }
                                 isSelectionMode = false
                                 selectedTrackIds = emptySet()
@@ -466,7 +513,7 @@ fun LibraryScreen(
 
         // Диалог выбора плейлиста для пакетного добавления
         if (showPlaylistChooserDialog) {
-            val currentTracksList = if (selectedTab == LibraryTab.FAVORITES) myTracks else downloadedTracks
+            val currentTracksList = if (selectedTab == LibraryTab.FAVORITES) myTracks else offlineTracks
             val selectedTracks = currentTracksList.filter { selectedTrackIds.contains(it.fullId) }
 
             AlertDialog(
@@ -516,7 +563,10 @@ private fun EmptyLibraryMessage(text: String) {
 private fun PlaylistListItem(
     playlist: Playlist,
     subtitle: String,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onTrailingActionClick: (() -> Unit)? = null,
+    trailingIcon: androidx.compose.ui.graphics.vector.ImageVector = Icons.Default.ChevronRight,
+    trailingTint: Color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
 ) {
     ListItem(
         leadingContent = {
@@ -536,11 +586,21 @@ private fun PlaylistListItem(
         },
         supportingContent = { Text(subtitle) },
         trailingContent = {
-            Icon(
-                imageVector = Icons.Default.ChevronRight,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-            )
+            if (onTrailingActionClick != null) {
+                IconButton(onClick = onTrailingActionClick) {
+                    Icon(
+                        imageVector = trailingIcon,
+                        contentDescription = "Удалить из кеша",
+                        tint = trailingTint
+                    )
+                }
+            } else {
+                Icon(
+                    imageVector = Icons.Default.ChevronRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                )
+            }
         },
         modifier = Modifier.clickable(onClick = onClick)
     )

@@ -33,11 +33,12 @@ data class Track(
     val isLiked: Boolean = false,
     val localFilePath: String? = null,
     val restriction: TrackRestriction = TrackRestriction.NONE,
-    val restrictionText: String? = null
+    val restrictionText: String? = null,
+    val isCached: Boolean = false
 ) {
     val fullId: String get() = "${ownerId}_${id}"
     val isLocal: Boolean get() = !localFilePath.isNullOrEmpty()
-    val isRestricted: Boolean get() = restriction != TrackRestriction.NONE || (streamUrl.isEmpty() && !isLocal && duration > 0)
+    val isRestricted: Boolean get() = restriction != TrackRestriction.NONE || (streamUrl.isEmpty() && !isLocal && !isCached && duration > 0)
     val displayRestriction: String get() = restrictionText?.takeIf { it.isNotBlank() } ?: restriction.description.takeIf { it.isNotEmpty() } ?: "Недоступно"
 }
 

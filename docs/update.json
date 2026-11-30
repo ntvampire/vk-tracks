@@ -1,8 +1,8 @@
 {
-    "versionCode":  72,
-    "versionName":  "1.1.1",
-    "downloadUrl":  "https://github.com/ntvampire/vk-tracks/releases/download/v1.1.1/VK-Tracks-1.1.1.apk",
-    "mirrorUrl":  "https://ntvampire.github.io/vk-tracks/VK-Tracks-1.1.1.apk",
-    "sha256":  "43f96382cf200dc7d218e5aa3c1d976147d30df4075ff3dbb3d2bb582f741875",
-    "changelog":  "Улучшен Mesh-градиент плеера: прямой AGSL-сэмплинг размытой обложки (3 вращающихся warp-слоя) и диверсифицированная палитра цветов для выразительных переливов без однотонного усреднения."
+    "versionCode":  73,
+    "versionName":  "1.2.0",
+    "downloadUrl":  "https://github.com/ntvampire/vk-tracks/releases/download/v1.2.0/VK-Tracks-1.2.0.apk",
+    "mirrorUrl":  "https://ntvampire.github.io/vk-tracks/VK-Tracks-1.2.0.apk",
+    "sha256":  "b2e840c558a802f1e64bebd9755002650c9f48326c9d5e7641d59337b8bc9ade",
+    "changelog":  "Защита воспроизведения при обрыве связи, увеличенный буфер и предзагрузка следующего трека, двухконтурный оффлайн-кеш со стабильными ключами, раздел «Оффлайн» с кешированием плейлистов и треков."
 }

@@ -58,6 +58,9 @@ fun PlaylistDetailSheet(
     isUserPlaylist: Boolean = false,
     userPlaylists: List<Playlist> = emptyList(),
     playlistError: String? = null,
+    isPlaylistCached: Boolean = false,
+    cachingProgress: Pair<Int, Int>? = null,
+    onCachePlaylistClick: (() -> Unit)? = null,
     onRetryClick: (() -> Unit)? = null,
     onCreateNewPlaylistClick: (() -> Unit)? = null,
     onEditPlaylistClick: ((Playlist, String, String, Uri?) -> Unit)? = null,
@@ -175,6 +178,16 @@ fun PlaylistDetailSheet(
                         )
                     }
 
+                    if (onCachePlaylistClick != null && (tracks.isNotEmpty() || isPlaylistCached)) {
+                        IconButton(onClick = onCachePlaylistClick) {
+                            Icon(
+                                imageVector = Icons.Default.OfflinePin,
+                                contentDescription = if (isPlaylistCached) "Удалить из оффлайн-кеша" else "Кешировать плейлист",
+                                tint = if (isPlaylistCached || cachingProgress != null) AppleRed else MaterialTheme.colorScheme.onBackground
+                            )
+                        }
+                    }
+
                     if (tracks.isNotEmpty()) {
                         IconButton(onClick = { onDownloadAllClick(tracks) }) {
                             Icon(
@@ -263,6 +276,21 @@ fun PlaylistDetailSheet(
                                 fontWeight = FontWeight.Medium,
                                 color = AppleRed
                             )
+                            if (cachingProgress != null) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Кеширование в оффлайн: ${cachingProgress.first} из ${cachingProgress.second}",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else if (isPlaylistCached) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Доступен оффлайн в кеше",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
 
                             Spacer(modifier = Modifier.height(16.dp))
 

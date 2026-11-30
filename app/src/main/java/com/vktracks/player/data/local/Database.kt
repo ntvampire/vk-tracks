@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.*
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.vktracks.player.data.model.Playlist
 import com.vktracks.player.data.model.Track
 import kotlinx.coroutines.flow.Flow
 
@@ -12,7 +13,8 @@ import kotlinx.coroutines.flow.Flow
     indices = [
         Index(value = ["isDownloaded"], name = "index_tracks_isDownloaded"),
         Index(value = ["isLiked"], name = "index_tracks_isLiked"),
-        Index(value = ["lastPlayedTimestamp"], name = "index_tracks_lastPlayedTimestamp")
+        Index(value = ["lastPlayedTimestamp"], name = "index_tracks_lastPlayedTimestamp"),
+        Index(value = ["isCached"], name = "index_tracks_isCached")
     ]
 )
 data class TrackEntity(
@@ -31,8 +33,149 @@ data class TrackEntity(
     val isLiked: Boolean,
     val localFilePath: String?,
     val isDownloaded: Boolean = false,
-    val lastPlayedTimestamp: Long = 0
+    val lastPlayedTimestamp: Long = 0,
+    val isCached: Boolean = false,
+    val cachedTimestamp: Long = 0
 )
+
+@Entity(tableName = "cached_playlists")
+data class CachedPlaylistEntity(
+    @PrimaryKey val id: String, // ownerId_id
+    val playlistId: Long,
+    val ownerId: Long,
+    val title: String,
+    val description: String? = null,
+    val coverUrl: String? = null,
+    val localCoverPath: String? = null,
+    val isAlbum: Boolean = false,
+    val trackCount: Int = 0,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "cached_playlist_tracks",
+    primaryKeys = ["playlistId", "trackId"],
+    indices = [
+        Index(value = ["playlistId"], name = "index_cpt_playlistId"),
+        Index(value = ["trackId"], name = "index_cpt_trackId")
+    ]
+)
+data class CachedPlaylistTrackEntity(
+    val playlistId: String,
+    val trackId: String,
+    val position: Int
+)
+
+fun CachedPlaylistEntity.toPlaylist(): Playlist = Playlist(
+    id = playlistId,
+    ownerId = ownerId,
+    title = title,
+    description = description,
+    coverUrl = localCoverPath?.takeIf { it.isNotBlank() } ?: coverUrl,
+    count = trackCount,
+    isAlbum = isAlbum
+)
+
+fun TrackEntity.toTrack(): Track = Track(
+    id = trackId,
+    ownerId = ownerId,
+    title = title,
+    artist = artist,
+    duration = duration,
+    streamUrl = streamUrl,
+    coverUrl = coverUrl,
+    albumTitle = albumTitle,
+    isExplicit = isExplicit,
+    lyricsId = lyricsId,
+    accessKey = accessKey,
+    isLiked = isLiked,
+    localFilePath = localFilePath,
+    isCached = isCached
+)
+
+fun Track.toEntityPreserveDefaults(): TrackEntity = TrackEntity(
+    id = fullId,
+    trackId = id,
+    ownerId = ownerId,
+    title = title,
+    artist = artist,
+    duration = duration,
+    streamUrl = streamUrl,
+    coverUrl = coverUrl,
+    albumTitle = albumTitle,
+    isExplicit = isExplicit,
+    lyricsId = lyricsId,
+    accessKey = accessKey,
+    isLiked = isLiked,
+    localFilePath = localFilePath,
+    isDownloaded = false
+)
+
+@Dao
+interface OfflineDao {
+    @Query("SELECT * FROM tracks WHERE isCached = 1 ORDER BY cachedTimestamp DESC")
+    fun observeCachedTracks(): Flow<List<TrackEntity>>
+
+    @Query("SELECT * FROM tracks WHERE isCached = 1 ORDER BY cachedTimestamp DESC")
+    suspend fun getCachedTracksList(): List<TrackEntity>
+
+    @Query("SELECT id FROM tracks WHERE isCached = 1")
+    suspend fun getCachedTrackIds(): List<String>
+
+    @Query("UPDATE tracks SET isCached = :cached, cachedTimestamp = :timestamp WHERE id = :id")
+    suspend fun markTrackCached(id: String, cached: Boolean, timestamp: Long = System.currentTimeMillis())
+
+    @Query("UPDATE tracks SET isCached = 0, cachedTimestamp = 0 WHERE isCached = 1")
+    suspend fun clearAllCachedTrackFlags()
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCachedPlaylist(playlist: CachedPlaylistEntity)
+
+    @Query("SELECT * FROM cached_playlists ORDER BY updatedAt DESC")
+    fun observeCachedPlaylists(): Flow<List<CachedPlaylistEntity>>
+
+    @Query("SELECT * FROM cached_playlists ORDER BY updatedAt DESC")
+    suspend fun getCachedPlaylistsList(): List<CachedPlaylistEntity>
+
+    @Query("SELECT * FROM tracks WHERE isDownloaded = 1 OR isCached = 1 ORDER BY title ASC")
+    suspend fun getAllOfflineTracksList(): List<TrackEntity>
+
+    @Query("SELECT * FROM cached_playlists WHERE id = :playlistId LIMIT 1")
+    suspend fun getCachedPlaylist(playlistId: String): CachedPlaylistEntity?
+
+    @Query("SELECT trackId FROM cached_playlist_tracks WHERE playlistId = :playlistId ORDER BY position ASC")
+    suspend fun getPlaylistTrackIds(playlistId: String): List<String>
+
+    @Query(
+        """
+        SELECT t.* FROM tracks t
+        INNER JOIN cached_playlist_tracks cpt ON t.id = cpt.trackId
+        WHERE cpt.playlistId = :playlistId
+        ORDER BY cpt.position ASC
+        """
+    )
+    suspend fun getTracksForCachedPlaylist(playlistId: String): List<TrackEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertPlaylistTrackRefs(refs: List<CachedPlaylistTrackEntity>)
+
+    @Query("DELETE FROM cached_playlist_tracks WHERE playlistId = :playlistId")
+    suspend fun deletePlaylistTrackRefs(playlistId: String)
+
+    @Query("DELETE FROM cached_playlists WHERE id = :playlistId")
+    suspend fun deleteCachedPlaylist(playlistId: String)
+
+    @Query("SELECT COUNT(*) FROM cached_playlist_tracks WHERE trackId = :trackId")
+    suspend fun countPlaylistReferences(trackId: String): Int
+
+    @Transaction
+    suspend fun replacePlaylistTrackRefs(playlistId: String, refs: List<CachedPlaylistTrackEntity>) {
+        deletePlaylistTrackRefs(playlistId)
+        if (refs.isNotEmpty()) {
+            insertPlaylistTrackRefs(refs)
+        }
+    }
+}
 
 @Entity(tableName = "playlist_covers")
 data class PlaylistCoverEntity(
@@ -292,9 +435,52 @@ private val MIGRATION_10_11 = object : Migration(10, 11) {
     }
 }
 
+private val MIGRATION_11_12 = object : Migration(11, 12) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE tracks ADD COLUMN isCached INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE tracks ADD COLUMN cachedTimestamp INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_tracks_isCached ON tracks(isCached)")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS cached_playlists (
+                id TEXT NOT NULL PRIMARY KEY,
+                playlistId INTEGER NOT NULL,
+                ownerId INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT,
+                coverUrl TEXT,
+                localCoverPath TEXT,
+                isAlbum INTEGER NOT NULL DEFAULT 0,
+                trackCount INTEGER NOT NULL DEFAULT 0,
+                updatedAt INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS cached_playlist_tracks (
+                playlistId TEXT NOT NULL,
+                trackId TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                PRIMARY KEY(playlistId, trackId)
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_cpt_playlistId ON cached_playlist_tracks(playlistId)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_cpt_trackId ON cached_playlist_tracks(trackId)")
+    }
+}
+
 @Database(
-    entities = [TrackEntity::class, LyricsEntity::class, PlaylistCoverEntity::class, PendingDownloadEntity::class],
-    version = 11,
+    entities = [
+        TrackEntity::class,
+        LyricsEntity::class,
+        PlaylistCoverEntity::class,
+        PendingDownloadEntity::class,
+        CachedPlaylistEntity::class,
+        CachedPlaylistTrackEntity::class
+    ],
+    version = 12,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -302,6 +488,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun lyricsDao(): LyricsDao
     abstract fun playlistCoverDao(): PlaylistCoverDao
     abstract fun pendingDownloadDao(): PendingDownloadDao
+    abstract fun offlineDao(): OfflineDao
 
     companion object {
         @Volatile
@@ -317,7 +504,7 @@ abstract class AppDatabase : RoomDatabase() {
                     .addMigrations(
                         MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5,
                         MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9,
-                        MIGRATION_9_10, MIGRATION_10_11
+                        MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12
                     )
                     .build()
                 INSTANCE = instance

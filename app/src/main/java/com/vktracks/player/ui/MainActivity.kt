@@ -155,7 +155,10 @@ fun MainAppScreen(viewModel: MainViewModel) {
     val isSearching by viewModel.isSearching.collectAsState()
 
     val myTracks by viewModel.myTracks.collectAsState()
-    val downloadedTracks by viewModel.downloadedTracks.collectAsState()
+    val offlineTracks by viewModel.offlineTracks.collectAsState()
+    val offlinePlaylists by viewModel.offlinePlaylists.collectAsState()
+    val cachedTrackIds by viewModel.cachedTrackIds.collectAsState()
+    val cachingPlaylistProgress by viewModel.cachingPlaylistProgress.collectAsState()
     val historyTracks by viewModel.historyTracks.collectAsState()
     val isLoadingMoreTracks by viewModel.isLoadingMoreTracks.collectAsState()
 
@@ -267,7 +270,10 @@ fun MainAppScreen(viewModel: MainViewModel) {
                     MainTab.LIBRARY -> {
                         LibraryScreen(
                             myTracks = myTracks,
-                            downloadedTracks = downloadedTracks,
+                            offlineTracks = offlineTracks,
+                            offlinePlaylists = offlinePlaylists,
+                            cachedTrackIds = cachedTrackIds,
+                            cachingPlaylistProgress = cachingPlaylistProgress,
                             historyTracks = historyTracks,
                             playlists = playlists,
                             currentTrack = currentTrack,
@@ -279,10 +285,11 @@ fun MainAppScreen(viewModel: MainViewModel) {
                             onLoadMoreTracks = { viewModel.loadMoreMyTracks() },
                             onTrackClick = { track, list -> viewModel.playTrack(track, list) },
                             onPlaylistClick = { playlist -> viewModel.openPlaylist(playlist) },
+                            onUncachePlaylistClick = { playlist -> viewModel.uncachePlaylist(playlist) },
                             onLikeClick = { viewModel.toggleTrackLike(it) },
                             onDownloadClick = { track, subfolder -> viewModel.downloadTrack(track, subfolder) },
                             onBatchDownloadClick = { tracks -> viewModel.downloadTracks(tracks, "Favorites") },
-                            onBatchDeleteDownloadedClick = { tracks -> viewModel.deleteDownloadedTracks(tracks) },
+                            onBatchDeleteOfflineClick = { tracks -> viewModel.removeOfflineTracks(tracks) },
                             onBatchRemoveFavoritesClick = { tracks -> viewModel.removeTracksFromFavorites(tracks) },
                             onBatchAddToPlaylistClick = { playlist, tracks -> viewModel.addTracksToPlaylist(playlist, tracks) },
                             onLoginClick = { showAuthDialog = true },
@@ -345,6 +352,8 @@ fun MainAppScreen(viewModel: MainViewModel) {
                 if (selectedPlaylist != null) {
                     selectedPlaylist?.let { playlist ->
                         val isUserPlaylist = !playlist.isAlbum && (playlist.ownerId == currentUserId || (playlist.ownerId > 0 && playlists.any { it.id == playlist.id && it.ownerId == playlist.ownerId }))
+                        val isPlaylistCached = offlinePlaylists.any { it.fullId == playlist.fullId }
+                        val plCachingProgress = cachingPlaylistProgress[playlist.fullId]
 
                         PlaylistDetailSheet(
                             playlist = playlist,
@@ -359,6 +368,9 @@ fun MainAppScreen(viewModel: MainViewModel) {
                             isUserPlaylist = isUserPlaylist,
                             userPlaylists = userPlaylists,
                             playlistError = playlistError,
+                            isPlaylistCached = isPlaylistCached,
+                            cachingProgress = plCachingProgress,
+                            onCachePlaylistClick = { viewModel.togglePlaylistCache(playlist, selectedPlaylistTracks) },
                             onRetryClick = { viewModel.openPlaylist(playlist) },
                             onCreateNewPlaylistClick = { showCreatePlaylistDialog = true },
                             onTrackClick = { track, list -> viewModel.playTrack(track, list) },
@@ -554,12 +566,17 @@ fun MainAppScreen(viewModel: MainViewModel) {
         // Контекстное меню трека (3 точки / долгое нажатие)
         contextMenuTrack?.let { track ->
             val isDownloaded = downloadedTrackIds.contains(track.fullId) || track.isLocal
+            val isCached = cachedTrackIds.contains(track.fullId) || track.isCached
             TrackContextMenuBottomSheet(
                 track = track,
                 playlists = userPlaylists,
                 isDownloaded = isDownloaded,
                 onDownloadClick = {
                     viewModel.downloadTrack(track)
+                },
+                isCached = isCached,
+                onToggleCacheClick = {
+                    viewModel.toggleTrackCache(track)
                 },
                 currentPlaylist = contextMenuPlaylist,
                 onRemoveFromPlaylist = { playlist, trackToRemove ->

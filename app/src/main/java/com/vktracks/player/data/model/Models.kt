@@ -187,12 +187,103 @@ enum class RadioStation(
 }
 
 @Immutable
-data class VkMixSettings(
-    val mood: String = "any", // "any", "energetic", "calm", "sad", "happy"
-    val familiarity: String = "any", // "any", "familiar", "discover", "popular"
-    val language: String = "any", // "any", "russian", "foreign"
-    val genre: String = "any" // "any", "pop", "rock", "hiphop", "electro", "indie", "metal"
+data class VkMixOption(
+    val id: String,
+    val title: String,
+    val iconUrl: String? = null,
+    val selected: Boolean = false
 )
+
+@Immutable
+data class VkMixCategory(
+    val id: String,
+    val title: String,
+    val type: String = "button_horizontal_group",
+    val options: List<VkMixOption> = emptyList()
+)
+
+@Immutable
+data class VkMixSettingsSchema(
+    val title: String = "VK mix",
+    val subtitle: String = "",
+    val categories: List<VkMixCategory> = emptyList()
+)
+
+@Immutable
+data class VkMixSettings(
+    val mixId: String = DEFAULT_MIX_ID,
+    val entityId: String? = null,
+    val selectedOptions: Map<String, String> = emptyMap(), // categoryId -> optionId
+    val selectedLabels: Map<String, String> = emptyMap()   // categoryId -> optionTitle
+) {
+    val activeFilterLabels: List<String>
+        get() = selectedLabels.entries
+            .filter { (catId, label) -> !selectedOptions[catId].isNullOrBlank() && label.isNotBlank() }
+            .map { it.value }
+
+    fun toggleOption(categoryId: String, option: VkMixOption): VkMixSettings {
+        val currentOption = selectedOptions[categoryId]
+        return if (currentOption == option.id) {
+            copy(
+                selectedOptions = selectedOptions - categoryId,
+                selectedLabels = selectedLabels - categoryId
+            )
+        } else {
+            copy(
+                selectedOptions = selectedOptions + (categoryId to option.id),
+                selectedLabels = selectedLabels + (categoryId to option.title)
+            )
+        }
+    }
+
+    fun cleared(): VkMixSettings = copy(
+        selectedOptions = emptyMap(),
+        selectedLabels = emptyMap()
+    )
+
+    companion object {
+        const val DEFAULT_MIX_ID = "common"
+
+        fun fromSchemaDefaults(mixId: String, schema: VkMixSettingsSchema): VkMixSettings {
+            val opts = LinkedHashMap<String, String>()
+            val labels = LinkedHashMap<String, String>()
+            for (category in schema.categories) {
+                val preselected = category.options.firstOrNull { it.selected } ?: continue
+                opts[category.id] = preselected.id
+                labels[category.id] = preselected.title
+            }
+            return VkMixSettings(
+                mixId = mixId.ifBlank { DEFAULT_MIX_ID },
+                selectedOptions = opts,
+                selectedLabels = labels
+            )
+        }
+
+        /** Формирует параметр `options` для `audio.getStreamMixAudios`: `{"catId":["optId"]}`. */
+        fun encodeOptionsJson(options: Map<String, String>): String? {
+            val validEntries = options.entries.filter { it.key.isNotBlank() && it.value.isNotBlank() }
+            if (validEntries.isEmpty()) return null
+            return validEntries.joinToString(prefix = "{", postfix = "}", separator = ",") { (k, v) ->
+                "\"${escapeJsonString(k)}\":[\"${escapeJsonString(v)}\"]"
+            }
+        }
+
+        private fun escapeJsonString(value: String): String {
+            val sb = StringBuilder(value.length)
+            for (ch in value) {
+                when (ch) {
+                    '\\' -> sb.append("\\\\")
+                    '"' -> sb.append("\\\"")
+                    '\n' -> sb.append("\\n")
+                    '\r' -> sb.append("\\r")
+                    '\t' -> sb.append("\\t")
+                    else -> sb.append(ch)
+                }
+            }
+            return sb.toString()
+        }
+    }
+}
 
 @Immutable
 data class AudiosPage(

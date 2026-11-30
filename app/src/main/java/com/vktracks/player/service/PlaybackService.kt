@@ -1355,6 +1355,28 @@ class PlaybackService : MediaLibraryService() {
         saveQueueState()
     }
 
+    /** Добавляет пачку треков (например, следующую порцию VK Mix) в конец текущей очереди без прерывания воспроизведения. */
+    fun appendQueueItems(tracks: List<Track>) {
+        if (tracks.isEmpty()) return
+        val existingIds = currentQueue.map { it.fullId }.toHashSet()
+        val uniqueNew = tracks.filter { isTrackPlayable(it) && existingIds.add(it.fullId) }
+        if (uniqueNew.isEmpty()) return
+
+        if (currentQueue.isEmpty()) {
+            playQueue(uniqueNew, 0)
+            return
+        }
+
+        val mediaItems = uniqueNew.map { track -> buildMediaItem(track) }
+        val newQueue = currentQueue.toMutableList().apply { addAll(uniqueNew) }
+        currentQueue = newQueue
+        _currentQueueFlow.value = newQueue
+
+        player.addMediaItems(mediaItems)
+        scheduleNextTrackPreload()
+        saveQueueState()
+    }
+
     fun moveQueueItem(fromIndex: Int, toIndex: Int) {
         if (fromIndex !in currentQueue.indices || toIndex !in currentQueue.indices || fromIndex == toIndex) return
         val newQueue = currentQueue.toMutableList()

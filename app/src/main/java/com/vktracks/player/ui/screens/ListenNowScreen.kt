@@ -29,6 +29,7 @@ import coil.compose.AsyncImage
 import com.vktracks.player.data.model.RadioStation
 import com.vktracks.player.data.model.Track
 import com.vktracks.player.data.model.VkMixSettings
+import com.vktracks.player.data.model.VkMixSettingsSchema
 import com.vktracks.player.ui.components.VkMixSettingsSheet
 import com.vktracks.player.ui.theme.AppleRed
 
@@ -38,6 +39,10 @@ fun ListenNowScreen(
     currentTrack: Track?,
     isPlaying: Boolean,
     mixSettings: VkMixSettings,
+    mixSchema: VkMixSettingsSchema?,
+    isLoadingMixSettings: Boolean,
+    mixSettingsError: String?,
+    onLoadMixSettings: (forceRefresh: Boolean) -> Unit,
     onVkMixClick: () -> Unit,
     onUpdateMixSettings: (VkMixSettings) -> Unit,
     onRadioClick: (RadioStation) -> Unit,
@@ -49,6 +54,10 @@ fun ListenNowScreen(
     if (showMixSettingsSheet) {
         VkMixSettingsSheet(
             currentSettings = mixSettings,
+            schema = mixSchema,
+            isLoading = isLoadingMixSettings,
+            errorMessage = mixSettingsError,
+            onLoadSettings = onLoadMixSettings,
             onApply = { onUpdateMixSettings(it) },
             onDismiss = { showMixSettingsSheet = false }
         )
@@ -181,40 +190,8 @@ fun ListenNowScreen(
                         }
                     }
 
-                    // Активные фильтры VK Mix
-                    val activeFilters = buildList {
-                        if (mixSettings.mood != "any") {
-                            add(when (mixSettings.mood) {
-                                "energetic" -> "Бодрое"
-                                "calm" -> "Спокойное"
-                                "sad" -> "Грустное"
-                                "happy" -> "Радостное"
-                                else -> mixSettings.mood
-                            })
-                        }
-                        if (mixSettings.familiarity != "any") {
-                            add(when (mixSettings.familiarity) {
-                                "familiar" -> "Знакомое"
-                                "discover" -> "Открытия"
-                                "popular" -> "Популярное"
-                                else -> mixSettings.familiarity
-                            })
-                        }
-                        if (mixSettings.language != "any") {
-                            add(if (mixSettings.language == "russian") "Русский" else "Иностранный")
-                        }
-                        if (mixSettings.genre != "any") {
-                            add(when (mixSettings.genre) {
-                                "pop" -> "Поп"
-                                "rock" -> "Рок"
-                                "hiphop" -> "Хип-хоп"
-                                "electro" -> "Электроника"
-                                "indie" -> "Инди"
-                                "metal" -> "Метал"
-                                else -> mixSettings.genre
-                            })
-                        }
-                    }
+                    // Активные серверные фильтры VK Mix
+                    val activeFilters = mixSettings.activeFilterLabels
 
                     if (activeFilters.isNotEmpty()) {
                         Spacer(modifier = Modifier.height(14.dp))

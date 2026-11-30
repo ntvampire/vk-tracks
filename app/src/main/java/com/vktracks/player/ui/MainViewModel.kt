@@ -47,6 +47,7 @@ import com.vktracks.player.data.model.SearchResult
 import com.vktracks.player.data.model.StreamMix
 import com.vktracks.player.data.model.Track
 import com.vktracks.player.data.model.VkMixSettings
+import com.vktracks.player.data.model.VkMixSettingsSchema
 import com.vktracks.player.data.updater.UpdateChecker
 import com.vktracks.player.service.PlaybackService
 import kotlinx.coroutines.Dispatchers
@@ -108,6 +109,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _vkMixSettings = MutableStateFlow(VkMixSettings())
     val vkMixSettings: StateFlow<VkMixSettings> = _vkMixSettings.asStateFlow()
+
+    private val _vkMixSchema = MutableStateFlow<VkMixSettingsSchema?>(null)
+    val vkMixSchema: StateFlow<VkMixSettingsSchema?> = _vkMixSchema.asStateFlow()
+
+    private val _isLoadingMixSettings = MutableStateFlow(false)
+    val isLoadingMixSettings: StateFlow<Boolean> = _isLoadingMixSettings.asStateFlow()
+
+    private val _mixSettingsError = MutableStateFlow<String?>(null)
+    val mixSettingsError: StateFlow<String?> = _mixSettingsError.asStateFlow()
+
+    @Volatile
+    private var isVkMixQueueActive: Boolean = false
+    private var mixAppendJob: Job? = null
 
     private val playlistTracksCache = ConcurrentHashMap<String, List<Track>>()
 
@@ -466,6 +480,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (track.fullId != lastLyricsTrackId) {
                         lastLyricsTrackId = track.fullId
                         loadLyrics(track)
+                        maybeAppendVkMixTracks(track)
                     }
                     if (!track.coverUrl.isNullOrEmpty() && _resolvedCovers.value[track.fullId] != track.coverUrl) {
                         _resolvedCovers.update { it + (track.fullId to track.coverUrl) }
@@ -565,6 +580,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         libraryPreloadJob?.cancel()
         searchJob?.cancel()
         radioMetadataJob?.cancel()
+        mixAppendJob?.cancel()
+        isVkMixQueueActive = false
         studio21WebSocket?.close(1000, "Logout")
         studio21WebSocket = null
 
@@ -574,6 +591,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _playlists.value = emptyList()
         _likedTrackIds.value = emptySet()
         _radioTracks.value = emptyList()
+        _vkMixSchema.value = null
+        _vkMixSettings.value = VkMixSettings()
+        _mixSettingsError.value = null
+        _isLoadingMixSettings.value = false
         _recommendations.value = emptyList()
         _searchResults.value = emptyList()
         _searchPlaylists.value = emptyList()
@@ -797,6 +818,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var radioMetadataJob: Job? = null
     private var studio21WebSocket: WebSocket? = null
 
+    fun loadVkMixSettings(forceRefresh: Boolean = false) {
+        if (!forceRefresh && _vkMixSchema.value != null) return
+        if (_isLoadingMixSettings.value) return
+
+        viewModelScope.launch {
+            _isLoadingMixSettings.value = true
+            _mixSettingsError.value = null
+            try {
+                val mixId = _vkMixSettings.value.mixId
+                val schema = apiClient.getStreamMixSettings(mixId)
+                if (schema != null && schema.categories.isNotEmpty()) {
+                    _vkMixSchema.value = schema
+                    if (_vkMixSettings.value.selectedOptions.isEmpty()) {
+                        val serverDefaults = VkMixSettings.fromSchemaDefaults(mixId, schema)
+                        if (serverDefaults.selectedOptions.isNotEmpty()) {
+                            _vkMixSettings.value = serverDefaults
+                        }
+                    }
+                } else if (_vkMixSchema.value == null) {
+                    _mixSettingsError.value = "Не удалось загрузить настройки VK mix с сервера"
+                }
+            } catch (e: Exception) {
+                Log.e("MainViewModel", "Failed to load VK mix settings", e)
+                if (_vkMixSchema.value == null) {
+                    _mixSettingsError.value = "Ошибка загрузки настроек VK mix"
+                }
+            } finally {
+                _isLoadingMixSettings.value = false
+            }
+        }
+    }
+
     fun updateVkMixSettings(settings: VkMixSettings) {
         _vkMixSettings.value = settings
         playVkMix(settings)
@@ -812,39 +865,74 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun playVkMix(settings: VkMixSettings = _vkMixSettings.value) {
         radioMetadataJob?.cancel()
+        mixAppendJob?.cancel()
+        isVkMixQueueActive = false
         studio21WebSocket?.close(1000, "Switch to mix")
         studio21WebSocket = null
 
         viewModelScope.launch {
             _isLoading.value = true
             try {
-                var tracks = apiClient.getPersonalRadio(settings)
-                if (settings.familiarity == "familiar" && _myTracks.value.isNotEmpty()) {
-                    val favSub = _myTracks.value.shuffled().take(15)
-                    tracks = (favSub + tracks).distinctBy { it.fullId }
-                } else if (settings.familiarity == "discover" && _likedTrackIds.value.isNotEmpty()) {
-                    val liked = _likedTrackIds.value
-                    tracks = tracks.filter { !liked.contains(it.fullId) }
-                } else if (settings.familiarity == "popular") {
-                    val popular = apiClient.getChartTracks(15)
-                    if (popular.isNotEmpty()) {
-                        tracks = (popular.take(10) + tracks).distinctBy { it.fullId }
-                    }
-                }
+                val tracks = apiClient.getPersonalRadio(settings)
                 if (tracks.isNotEmpty()) {
                     _radioTracks.value = tracks
-                    playTrack(tracks.first(), tracks)
+                    playTrack(tracks.first(), tracks, keepVkMixActive = true)
+                    if (tracks.size <= 6) {
+                        appendVkMixBatchAsync(settings)
+                    }
+                } else {
+                    val msg = if (settings.selectedOptions.isNotEmpty()) {
+                        "VK Mix не вернул треки для выбранных настроек"
+                    } else {
+                        "Не удалось загрузить VK mix"
+                    }
+                    showToast(msg)
                 }
             } catch (e: Exception) {
-                android.util.Log.e("MainViewModel", "Failed to play VK mix", e)
+                Log.e("MainViewModel", "Failed to play VK mix", e)
+                showToast("Ошибка запуска VK mix")
             } finally {
                 _isLoading.value = false
             }
         }
     }
 
+    private fun maybeAppendVkMixTracks(currentTrack: Track) {
+        if (!isVkMixQueueActive || mixAppendJob?.isActive == true) return
+        val queue = PlaybackService.currentQueueFlow.value
+        if (queue.isEmpty()) return
+        val idx = queue.indexOfFirst { it.fullId == currentTrack.fullId }
+        if (idx >= 0 && (queue.size - 1 - idx) <= 3) {
+            appendVkMixBatchAsync(_vkMixSettings.value)
+        }
+    }
+
+    private fun appendVkMixBatchAsync(settings: VkMixSettings) {
+        if (mixAppendJob?.isActive == true) return
+        mixAppendJob = viewModelScope.launch {
+            try {
+                val moreTracks = apiClient.getStreamMixAudios(
+                    mixId = settings.mixId,
+                    entityId = settings.entityId,
+                    selectedOptions = settings.selectedOptions,
+                    append = true,
+                    count = 5
+                )
+                if (moreTracks.isNotEmpty() && isVkMixQueueActive) {
+                    ensurePlaybackService { service ->
+                        service.appendQueueItems(moreTracks)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w("MainViewModel", "Failed to append VK mix tracks", e)
+            }
+        }
+    }
+
     fun playRadio(station: RadioStation) {
         radioMetadataJob?.cancel()
+        mixAppendJob?.cancel()
+        isVkMixQueueActive = false
         studio21WebSocket?.close(1000, "Switch radio")
         studio21WebSocket = null
 
@@ -1475,8 +1563,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun playTrack(track: Track, queue: List<Track>) {
+    fun playTrack(track: Track, queue: List<Track>, keepVkMixActive: Boolean = false) {
         radioMetadataJob?.cancel()
+        if (!keepVkMixActive) {
+            mixAppendJob?.cancel()
+            isVkMixQueueActive = false
+        } else {
+            isVkMixQueueActive = true
+        }
         studio21WebSocket?.close(1000, "Normal track")
         studio21WebSocket = null
         if (track.isRestricted && !track.isLocal) {

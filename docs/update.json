@@ -1,8 +1,8 @@
 {
-    "versionCode":  73,
-    "versionName":  "1.2.0",
-    "downloadUrl":  "https://github.com/ntvampire/vk-tracks/releases/download/v1.2.0/VK-Tracks-1.2.0.apk",
-    "mirrorUrl":  "https://ntvampire.github.io/vk-tracks/VK-Tracks-1.2.0.apk",
-    "sha256":  "b2e840c558a802f1e64bebd9755002650c9f48326c9d5e7641d59337b8bc9ade",
-    "changelog":  "Защита воспроизведения при обрыве связи, увеличенный буфер и предзагрузка следующего трека, двухконтурный оффлайн-кеш со стабильными ключами, раздел «Оффлайн» с кешированием плейлистов и треков."
+    "versionCode":  74,
+    "versionName":  "1.2.1",
+    "downloadUrl":  "https://github.com/ntvampire/vk-tracks/releases/download/v1.2.1/VK-Tracks-1.2.1.apk",
+    "mirrorUrl":  "https://ntvampire.github.io/vk-tracks/VK-Tracks-1.2.1.apk",
+    "sha256":  "fddeb813a10af92ddc61d7718d1fc1643df97a39e9fadc16c71d4470f9aa26cf",
+    "changelog":  "Исправлены настройки VK Mix: серверная загрузка категорий и опций потока (audio.getStreamMixSettings), запуск микса с серверными параметрами (audio.getStreamMixAudios) вместо поиска и автодозагрузка очереди."
 }

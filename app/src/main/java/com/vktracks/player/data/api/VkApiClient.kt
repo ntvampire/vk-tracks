@@ -14,7 +14,10 @@ import com.vktracks.player.data.model.SearchResult
 import com.vktracks.player.data.model.StreamMix
 import com.vktracks.player.data.model.Track
 import com.vktracks.player.data.model.TrackRestriction
+import com.vktracks.player.data.model.VkMixCategory
+import com.vktracks.player.data.model.VkMixOption
 import com.vktracks.player.data.model.VkMixSettings
+import com.vktracks.player.data.model.VkMixSettingsSchema
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -545,7 +548,7 @@ class VkApiClient(
                     dataType = "audio_stream_mixes",
                     mixes = listOf(
                         StreamMix(
-                            id = "personal_radio",
+                            id = VkMixSettings.DEFAULT_MIX_ID,
                             title = "VK mix",
                             subtitle = "Динамический плейлист, который подстраивается под ваши вкусы",
                             mixType = "personal"
@@ -726,7 +729,7 @@ class VkApiClient(
 
     suspend fun getMixTracks(mix: StreamMix): List<Track> = withContext(Dispatchers.IO) {
         when (mix.mixType) {
-            "personal" -> getPersonalRadio()
+            "personal" -> getPersonalRadio(VkMixSettings(mixId = mix.id.ifBlank { VkMixSettings.DEFAULT_MIX_ID }))
             "artist" -> searchCatalog(mix.title).tracks.ifEmpty { getRecommendations(0, 30) }
             "genre" -> searchCatalog(mix.title).tracks.ifEmpty { getRecommendations(0, 30) }
             else -> {
@@ -793,81 +796,160 @@ class VkApiClient(
         parseTracksList(json)
     }
 
+    /**
+     * Загружает с сервера ВК категории и опции настройки потока (`audio.getStreamMixSettings`).
+     */
+    suspend fun getStreamMixSettings(mixId: String = VkMixSettings.DEFAULT_MIX_ID): VkMixSettingsSchema? =
+        withContext(Dispatchers.IO) {
+            val targetMixId = mixId.ifBlank { VkMixSettings.DEFAULT_MIX_ID }
+            val json = callVkApi(
+                "audio.getStreamMixSettings",
+                mapOf(
+                    "mix_id" to targetMixId,
+                    "v" to "5.272"
+                )
+            ) ?: return@withContext null
+
+            if (json.has("error")) return@withContext null
+            val responseObj = json.optJSONObject("response") ?: return@withContext null
+            val settingsObj = responseObj.optJSONObject("settings") ?: responseObj
+
+            val title = settingsObj.optString("title", "VK mix").ifBlank { "VK mix" }
+            val subtitle = settingsObj.optString("subtitle", "")
+            val categoriesJson = settingsObj.optJSONArray("mix_categories")
+                ?: settingsObj.optJSONArray("categories")
+                ?: return@withContext VkMixSettingsSchema(title = title, subtitle = subtitle)
+
+            val categories = mutableListOf<VkMixCategory>()
+            for (i in 0 until categoriesJson.length()) {
+                val catObj = categoriesJson.optJSONObject(i) ?: continue
+                val catId = catObj.optString("id", "").trim()
+                if (catId.isEmpty()) continue
+                val catTitle = catObj.optString("title", "")
+                val catType = catObj.optString("type", "button_horizontal_group")
+                val optionsJson = catObj.optJSONArray("options")
+                val options = mutableListOf<VkMixOption>()
+                if (optionsJson != null) {
+                    for (j in 0 until optionsJson.length()) {
+                        val optObj = optionsJson.optJSONObject(j) ?: continue
+                        val optId = optObj.optString("id", "").trim()
+                        val optTitle = optObj.optString("title", "").trim()
+                        if (optId.isEmpty() || optTitle.isEmpty()) continue
+                        val iconUrl = optObj.optString("icon", "").takeIf { it.isNotBlank() }
+                        val selected = optObj.optBoolean("selected", false)
+                        options.add(
+                            VkMixOption(
+                                id = optId,
+                                title = optTitle,
+                                iconUrl = iconUrl,
+                                selected = selected
+                            )
+                        )
+                    }
+                }
+                if (options.isNotEmpty()) {
+                    categories.add(
+                        VkMixCategory(
+                            id = catId,
+                            title = catTitle,
+                            type = catType,
+                            options = options
+                        )
+                    )
+                }
+            }
+            VkMixSettingsSchema(title = title, subtitle = subtitle, categories = categories)
+        }
+
+    /**
+     * Запрашивает треки потока VK Mix на сервере ВК (`audio.getStreamMixAudios`).
+     * Параметр `options` передаётся в виде JSON `{"categoryId":["optionId"]}`.
+     */
+    suspend fun getStreamMixAudios(
+        mixId: String = VkMixSettings.DEFAULT_MIX_ID,
+        entityId: String? = null,
+        selectedOptions: Map<String, String> = emptyMap(),
+        append: Boolean = false,
+        count: Int = 5
+    ): List<Track> = withContext(Dispatchers.IO) {
+        val params = mutableMapOf(
+            "mix_id" to mixId.ifBlank { VkMixSettings.DEFAULT_MIX_ID },
+            "count" to count.coerceIn(1, 20).toString(),
+            "append" to if (append) "1" else "0",
+            "v" to "5.272"
+        )
+        if (!entityId.isNullOrBlank()) {
+            params["entity_id"] = entityId
+        }
+        val optionsJson = VkMixSettings.encodeOptionsJson(selectedOptions)
+        if (optionsJson != null) {
+            params["options"] = optionsJson
+        }
+
+        val json = callVkApi("audio.getStreamMixAudios", params) ?: return@withContext emptyList()
+        if (json.has("error")) return@withContext emptyList()
+        val parsed = parseTracksList(json)
+        if (parsed.isEmpty()) return@withContext emptyList()
+        enrichTracksWithVkDetails(parsed)
+    }
+
     suspend fun getPersonalRadio(settings: VkMixSettings? = null): List<Track> = withContext(Dispatchers.IO) {
+        val target = settings ?: VkMixSettings()
+        val mixId = target.mixId.ifBlank { VkMixSettings.DEFAULT_MIX_ID }
+
+        // 1. Официальный серверный поток VK Mix (audio.getStreamMixAudios)
+        val mixTracks = getStreamMixAudios(
+            mixId = mixId,
+            entityId = target.entityId,
+            selectedOptions = target.selectedOptions,
+            append = false,
+            count = 5
+        )
+        if (mixTracks.isNotEmpty()) {
+            return@withContext mixTracks
+        }
+
+        // Если пользователь явно задал настройки потока, не подменяем поток случайным поиском
+        if (target.selectedOptions.isNotEmpty()) {
+            return@withContext emptyList()
+        }
+
         val token = authManager.getAccessToken() ?: return@withContext emptyList()
         val userId = authManager.getUserId()
 
-        var tracks: List<Track> = emptyList()
+        // 2. Резерв для микса по умолчанию: UMA (VK Mix / Boom радио)
+        try {
+            val path = "/radio/personal/"
+            val crc = CRC32()
+            val userStr = if (userId > 0) userId.toString() else "anonymous"
+            crc.update(userStr.toByteArray(Charsets.UTF_8))
+            crc.update(path.toByteArray(Charsets.UTF_8))
+            crc.update(48) // '0'
 
-        // 1. Если задан конкретный жанр или настроение, ищем целевые треки
-        if (settings != null && (settings.genre != "any" || settings.mood != "any")) {
-            val queryTag = when {
-                settings.genre != "any" -> settings.genre
-                settings.mood == "energetic" -> "energy dance"
-                settings.mood == "calm" -> "chill relax"
-                settings.mood == "sad" -> "sad melancholy"
-                settings.mood == "happy" -> "happy party"
-                else -> ""
-            }
-            if (queryTag.isNotEmpty()) {
-                val genreTracks = searchCatalog(queryTag).tracks
-                if (genreTracks.isNotEmpty()) {
-                    tracks = genreTracks
-                }
-            }
-        }
+            val request = Request.Builder()
+                .url("https://api.moosic.io$path")
+                .header("User-Agent", vkAndroidUserAgent)
+                .header("X-App-Id", "6767438")
+                .header("X-Client-Version", "10683")
+                .header("X-CRC", crc.value.toString())
+                .header("Authorization", "Bearer $token")
+                .build()
 
-        // 2. Попытка запроса в UMA (VK Mix / Boom радио как в VKX)
-        if (tracks.isEmpty()) {
-            try {
-                val path = "/radio/personal/"
-                val crc = CRC32()
-                val userStr = if (userId > 0) userId.toString() else "anonymous"
-                crc.update(userStr.toByteArray(Charsets.UTF_8))
-                crc.update(path.toByteArray(Charsets.UTF_8))
-                crc.update(48) // '0'
-
-                val request = Request.Builder()
-                    .url("https://api.moosic.io$path")
-                    .header("User-Agent", vkAndroidUserAgent)
-                    .header("X-App-Id", "6767438")
-                    .header("X-Client-Version", "10683")
-                    .header("X-CRC", crc.value.toString())
-                    .header("Authorization", "Bearer $token")
-                    .build()
-
-                client.newCall(request).execute().use { response ->
-                    if (response.isSuccessful) {
-                        val body = response.body?.string()
-                        if (!body.isNullOrEmpty()) {
-                            val umaTracks = parseUmaTracks(JSONObject(body))
-                            if (umaTracks.isNotEmpty()) tracks = umaTracks
-                        }
+            client.newCall(request).execute().use { response ->
+                if (response.isSuccessful) {
+                    val body = response.body?.string()
+                    if (!body.isNullOrEmpty()) {
+                        val umaTracks = parseUmaTracks(JSONObject(body))
+                        if (umaTracks.isNotEmpty()) return@withContext umaTracks
                     }
                 }
-            } catch (e: Exception) {
-                Log.w("VkApiClient", "UMA personal radio request failed, falling back to recommendations", e)
             }
+        } catch (e: Exception) {
+            Log.w("VkApiClient", "UMA personal radio request failed, falling back to recommendations", e)
         }
 
-        // 3. Fallback на аудиорекомендации VK
-        if (tracks.isEmpty()) {
-            tracks = getRecommendations(0, 40)
-        }
-
-        // 4. Фильтрация по языку
-        if (settings != null && tracks.isNotEmpty()) {
-            val ruRegex = Regex("[а-яА-ЯёЁ]")
-            if (settings.language == "russian") {
-                val filtered = tracks.filter { ruRegex.containsMatchIn(it.title) || ruRegex.containsMatchIn(it.artist) }
-                if (filtered.isNotEmpty()) tracks = filtered
-            } else if (settings.language == "foreign") {
-                val filtered = tracks.filter { !ruRegex.containsMatchIn(it.title) && !ruRegex.containsMatchIn(it.artist) }
-                if (filtered.isNotEmpty()) tracks = filtered
-            }
-        }
-
-        tracks
+        // 3. Резерв на аудиорекомендации VK (только для микса без фильтров)
+        getRecommendations(0, 40)
     }
 
     suspend fun enrichTracksWithVkDetails(tracks: List<Track>): List<Track> =

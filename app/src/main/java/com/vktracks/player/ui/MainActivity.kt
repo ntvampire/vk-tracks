@@ -175,6 +175,9 @@ fun MainAppScreen(viewModel: MainViewModel) {
 
     val availableUpdate by viewModel.availableUpdate.collectAsState()
     val vkMixSettings by viewModel.vkMixSettings.collectAsState()
+    val vkMixSchema by viewModel.vkMixSchema.collectAsState()
+    val isLoadingMixSettings by viewModel.isLoadingMixSettings.collectAsState()
+    val mixSettingsError by viewModel.mixSettingsError.collectAsState()
     val updateProgress by viewModel.updateProgress.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
     val libraryError by viewModel.libraryError.collectAsState()
@@ -261,6 +264,10 @@ fun MainAppScreen(viewModel: MainViewModel) {
                             currentTrack = currentTrack,
                             isPlaying = isPlaying,
                             mixSettings = vkMixSettings,
+                            mixSchema = vkMixSchema,
+                            isLoadingMixSettings = isLoadingMixSettings,
+                            mixSettingsError = mixSettingsError,
+                            onLoadMixSettings = { force -> viewModel.loadVkMixSettings(force) },
                             onVkMixClick = { viewModel.playVkMix() },
                             onUpdateMixSettings = { viewModel.updateVkMixSettings(it) },
                             onRadioClick = { viewModel.playRadio(it) },

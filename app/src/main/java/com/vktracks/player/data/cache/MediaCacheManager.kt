@@ -90,9 +90,9 @@ class MediaCacheManager private constructor(private val context: Context) {
     private fun createHttpFactory(): DefaultHttpDataSource.Factory {
         return DefaultHttpDataSource.Factory()
             .setUserAgent("VKTracks/1.0 (Android)")
-            .setConnectTimeoutMs(15000)
-            .setReadTimeoutMs(30000)
-            .setAllowCrossProtocolRedirects(false)
+            .setConnectTimeoutMs(8_000)
+            .setReadTimeoutMs(15_000)
+            .setAllowCrossProtocolRedirects(true)
     }
 
     fun isCacheEnabled(): Boolean = prefs.getBoolean(PREF_CACHE_ENABLED, true)

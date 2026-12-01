@@ -36,6 +36,8 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultAllocator
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import com.vktracks.player.audio.EqualizerAudioProcessor
 import com.vktracks.player.data.cache.MediaCacheManager
@@ -102,6 +104,7 @@ class PlaybackService : MediaLibraryService() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var consecutiveErrorCount: Int = 0
     private var lastRefreshedErrorTrackId: String? = null
+    private var needsNotificationRecovery: Boolean = false
     private val equalizerProcessor = EqualizerAudioProcessor()
 
     private fun isTrustedController(controller: MediaSession.ControllerInfo): Boolean {
@@ -721,15 +724,29 @@ class PlaybackService : MediaLibraryService() {
         val extractorsFactory = DefaultExtractorsFactory()
             .setConstantBitrateSeekingEnabled(true)
 
+        // Устойчивая политика повторов при микросбоях сети в дороге (до 6 попыток, быстрый старт повтора)
+        val loadErrorHandlingPolicy = object : DefaultLoadErrorHandlingPolicy(6) {
+            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                val defaultDelay = super.getRetryDelayMsFor(loadErrorInfo)
+                if (defaultDelay == C.TIME_UNSET) return C.TIME_UNSET
+                return when (loadErrorInfo.errorCount) {
+                    1 -> 400L
+                    2 -> 900L
+                    else -> defaultDelay.coerceAtMost(4_000L)
+                }
+            }
+        }
+
         val mediaSourceFactory = DefaultMediaSourceFactory(this, extractorsFactory)
             .setDataSourceFactory(cacheManager.getDataSourceFactory())
+            .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
 
         // Опережающая буферизация в RAM (по образцу VKX):
-        // выкачиваем текущий трек целиком + держим 30с обратного буфера при просадках сети в дороге
+        // выкачиваем текущий трек вперёд (приоритет по времени) + 30с обратного буфера при просадках сети
         val allocator = DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE)
         val targetBufferBytes = minOf(
-            (Runtime.getRuntime().maxMemory() / 8L).toInt().coerceAtLeast(16 * 1024 * 1024),
-            48 * 1024 * 1024
+            (Runtime.getRuntime().maxMemory() / 8L).toInt().coerceAtLeast(24 * 1024 * 1024),
+            64 * 1024 * 1024
         )
         val loadControl = DefaultLoadControl.Builder()
             .setAllocator(allocator)
@@ -737,10 +754,10 @@ class PlaybackService : MediaLibraryService() {
                 /* minBufferMs = */ 30_000,
                 /* maxBufferMs = */ 300_000,
                 /* bufferForPlaybackMs = */ 1_500,
-                /* bufferForPlaybackAfterRebufferMs = */ 2_500
+                /* bufferForPlaybackAfterRebufferMs = */ 2_000
             )
             .setTargetBufferBytes(targetBufferBytes)
-            .setPrioritizeTimeOverSizeThresholds(false)
+            .setPrioritizeTimeOverSizeThresholds(true)
             .setBackBuffer(/* backBufferDurationMs = */ 30_000, /* retainBackBufferFromKeyframe = */ true)
             .build()
 
@@ -868,6 +885,10 @@ class PlaybackService : MediaLibraryService() {
                     _isPlaying.value = isPlaying
                     if (isPlaying) {
                         startProgressUpdates()
+                        if (needsNotificationRecovery) {
+                            needsNotificationRecovery = false
+                            forceRefreshNotification()
+                        }
                     } else {
                         stopProgressUpdates()
                         saveQueueState()
@@ -880,21 +901,24 @@ class PlaybackService : MediaLibraryService() {
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 try {
-                    if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
+                    val index = player.currentMediaItemIndex
+                    if (index !in currentQueue.indices) return
+                    val track = currentQueue[index]
+                    val isSameTrack = _currentTrack.value?.fullId == track.fullId
+                    if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED && isSameTrack && !needsNotificationRecovery) {
                         return
                     }
-                    val index = player.currentMediaItemIndex
-                    if (index in currentQueue.indices) {
-                        val track = currentQueue[index]
-                        _currentTrack.value = track
-                        _durationMs.value = (track.duration.toLong() * 1000L).coerceAtLeast(0)
+                    _currentTrack.value = track
+                    _durationMs.value = (track.duration.toLong() * 1000L).coerceAtLeast(0)
+                    if (!isSameTrack) {
                         currentNotificationBitmap = null
-                        saveHistory(track)
-                        loadArtworkAsync(track)
-                        updateNotificationLikeButton()
-                        saveQueueState()
-                        scheduleNextTrackPreload()
                     }
+                    saveHistory(track)
+                    loadArtworkAsync(track)
+                    updateNotificationLikeButton()
+                    refreshNotification()
+                    saveQueueState()
+                    scheduleNextTrackPreload()
                 } catch (e: Exception) {
                     android.util.Log.e("PlaybackService", "Error in onMediaItemTransition", e)
                 }
@@ -904,10 +928,15 @@ class PlaybackService : MediaLibraryService() {
                 if (playbackState == Player.STATE_READY) {
                     consecutiveErrorCount = 0
                     lastRefreshedErrorTrackId = null
+                    val wasRecovering = needsNotificationRecovery || _isWaitingForNetwork.value
+                    needsNotificationRecovery = false
                     _isWaitingForNetwork.value = false
                     unregisterNetworkCallback()
                     _durationMs.value = player.duration.coerceAtLeast(0)
                     scheduleNextTrackPreload()
+                    if (wasRecovering) {
+                        forceRefreshNotification()
+                    }
                 }
             }
 
@@ -941,6 +970,7 @@ class PlaybackService : MediaLibraryService() {
 
             override fun onPlayerError(error: PlaybackException) {
                 android.util.Log.e("PlaybackService", "ExoPlayer error: ${error.errorCodeName} (${error.errorCode}) - ${error.message}", error)
+                needsNotificationRecovery = true
                 recoverFromPlaybackError(error)
             }
         })
@@ -956,6 +986,15 @@ class PlaybackService : MediaLibraryService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         return START_NOT_STICKY
+    }
+
+    override fun onUpdateNotification(mediaSession: MediaSession, startInForegroundRequired: Boolean) {
+        val keepForeground = startInForegroundRequired ||
+            _isWaitingForNetwork.value ||
+            errorRecoveryJob?.isActive == true ||
+            player.playWhenReady ||
+            player.isPlaying
+        super.onUpdateNotification(mediaSession, keepForeground)
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -1049,8 +1088,10 @@ class PlaybackService : MediaLibraryService() {
 
     private fun waitForNetworkAndResume(targetIndex: Int, resumePosMs: Long, targetTrack: Track?) {
         unregisterNetworkCallback()
+        needsNotificationRecovery = true
         _isWaitingForNetwork.value = true
         player.playWhenReady = false
+        refreshNotification()
 
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         val request = NetworkRequest.Builder()
@@ -1094,6 +1135,7 @@ class PlaybackService : MediaLibraryService() {
                     player.seekTo(targetIndex, resumePosMs)
                     player.prepare()
                     player.play()
+                    forceRefreshNotification()
                 }
             }
         }
@@ -1415,7 +1457,22 @@ class PlaybackService : MediaLibraryService() {
     }
 
     fun refreshNotification() {
-        mediaSession?.let { onUpdateNotification(it, player.playWhenReady) }
+        val fg = player.playWhenReady ||
+            player.isPlaying ||
+            _isWaitingForNetwork.value ||
+            errorRecoveryJob?.isActive == true
+        mediaSession?.let { onUpdateNotification(it, fg) }
+    }
+
+    /** Принудительно перерисовывает системное уведомление (баннер в шторке) после сбоя или возврата сети. */
+    fun forceRefreshNotification() {
+        lastLoadedArtworkKey = null
+        lastNotifiedLikedState = null
+        _currentTrack.value?.let { track ->
+            loadArtworkAsync(track)
+        }
+        updateNotificationLikeButton()
+        refreshNotification()
     }
 
     fun updateLiveMetadata(title: String, artist: String, coverUrl: String? = null) {
@@ -1674,7 +1731,7 @@ class PlaybackService : MediaLibraryService() {
 
     private fun loadArtworkAsync(track: Track) {
         val currentKey = "${track.fullId}_${track.title}_${track.artist}_${track.coverUrl}"
-        if (lastLoadedArtworkKey == currentKey) {
+        if (lastLoadedArtworkKey == currentKey && currentNotificationBitmap != null) {
             return
         }
         lastLoadedArtworkKey = currentKey
@@ -1722,7 +1779,9 @@ class PlaybackService : MediaLibraryService() {
                                 } ?: false
                                 if (isCurrent && currentNotificationBitmap != bitmap) {
                                     currentNotificationBitmap = bitmap
-                                    mediaSession?.let { onUpdateNotification(it, player.playWhenReady) }
+                                    refreshNotification()
+                                } else if (isCurrent) {
+                                    refreshNotification()
                                 }
                             }
                         }

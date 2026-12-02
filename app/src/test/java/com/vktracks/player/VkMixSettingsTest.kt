@@ -5,6 +5,7 @@ import com.vktracks.player.data.model.VkMixOption
 import com.vktracks.player.data.model.VkMixSettings
 import com.vktracks.player.data.model.VkMixSettingsSchema
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -47,5 +48,14 @@ class VkMixSettingsTest {
         val unselected = switched.toggleOption("genre", hipHop)
         assertTrue(unselected.selectedOptions.isEmpty())
         assertTrue(unselected.activeFilterLabels.isEmpty())
+    }
+
+    @Test
+    fun shouldPrefetchNextBatchRespectsRemainingQueueThreshold() {
+        assertFalse(VkMixSettings.shouldPrefetchNextBatch(queueSize = 0, currentIndex = 0))
+        assertFalse(VkMixSettings.shouldPrefetchNextBatch(queueSize = 10, currentIndex = 2, threshold = 3))
+        assertTrue(VkMixSettings.shouldPrefetchNextBatch(queueSize = 10, currentIndex = 6, threshold = 3))
+        assertTrue(VkMixSettings.shouldPrefetchNextBatch(queueSize = 2, currentIndex = 0, threshold = 3))
+        assertTrue(VkMixSettings.shouldPrefetchNextBatch(queueSize = 2, currentIndex = 1, threshold = 3))
     }
 }

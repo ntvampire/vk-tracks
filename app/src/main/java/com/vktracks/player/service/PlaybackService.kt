@@ -65,6 +65,7 @@ import com.vktracks.player.data.local.AppDatabase
 import com.vktracks.player.data.local.TrackEntity
 import com.vktracks.player.data.model.Track
 import com.vktracks.player.data.model.TrackRestriction
+import com.vktracks.player.data.model.VkMixSettings
 import com.vktracks.player.data.settings.PlayerSettingsManager
 import com.vktracks.player.ui.MainActivity
 import org.json.JSONArray
@@ -105,6 +106,13 @@ class PlaybackService : MediaLibraryService() {
     private var consecutiveErrorCount: Int = 0
     private var lastRefreshedErrorTrackId: String? = null
     private var needsNotificationRecovery: Boolean = false
+    @Volatile
+    private var activeVkMixSettings: VkMixSettings? = null
+    private var mixAppendJob: Job? = null
+    private var upcomingRefreshJob: Job? = null
+    private var resumePrepareJob: Job? = null
+    private var lastPausedAtMs: Long = 0L
+    private var resumedAfterLongPauseAtMs: Long = 0L
     private val equalizerProcessor = EqualizerAudioProcessor()
 
     private fun isTrustedController(controller: MediaSession.ControllerInfo): Boolean {
@@ -799,14 +807,15 @@ class PlaybackService : MediaLibraryService() {
         val sessionPlayer = object : ForwardingPlayer(player) {
             override fun play() {
                 errorRecoveryJob?.cancel()
-                if (wrappedPlayer.playbackState == Player.STATE_IDLE || wrappedPlayer.playerError != null) {
-                    wrappedPlayer.prepare()
-                }
-                super.play()
+                resumeWithFreshStreamIfNeeded(useFade = false)
             }
 
             override fun seekToNext() {
                 errorRecoveryJob?.cancel()
+                if (!wrappedPlayer.hasNextMediaItem() && activeVkMixSettings != null) {
+                    appendNextVkMixBatch(advanceToNewTrack = true)
+                    return
+                }
                 val hadErrorOrIdle = wrappedPlayer.playbackState == Player.STATE_IDLE || wrappedPlayer.playerError != null
                 super.seekToNext()
                 if (hadErrorOrIdle && wrappedPlayer.mediaItemCount > 0) {
@@ -817,6 +826,10 @@ class PlaybackService : MediaLibraryService() {
 
             override fun seekToNextMediaItem() {
                 errorRecoveryJob?.cancel()
+                if (!wrappedPlayer.hasNextMediaItem() && activeVkMixSettings != null) {
+                    appendNextVkMixBatch(advanceToNewTrack = true)
+                    return
+                }
                 val hadErrorOrIdle = wrappedPlayer.playbackState == Player.STATE_IDLE || wrappedPlayer.playerError != null
                 super.seekToNextMediaItem()
                 if (hadErrorOrIdle && wrappedPlayer.mediaItemCount > 0) {
@@ -884,12 +897,22 @@ class PlaybackService : MediaLibraryService() {
                 try {
                     _isPlaying.value = isPlaying
                     if (isPlaying) {
+                        val pausedDuration = if (lastPausedAtMs > 0L) System.currentTimeMillis() - lastPausedAtMs else 0L
+                        if (pausedDuration > LONG_PAUSE_THRESHOLD_MS) {
+                            resumedAfterLongPauseAtMs = System.currentTimeMillis()
+                            refreshUpcomingQueueUrlsAsync()
+                        }
+                        lastPausedAtMs = 0L
                         startProgressUpdates()
+                        maybePrefetchVkMix()
                         if (needsNotificationRecovery) {
                             needsNotificationRecovery = false
                             forceRefreshNotification()
                         }
                     } else {
+                        if (lastPausedAtMs == 0L) {
+                            lastPausedAtMs = System.currentTimeMillis()
+                        }
                         stopProgressUpdates()
                         saveQueueState()
                     }
@@ -919,6 +942,7 @@ class PlaybackService : MediaLibraryService() {
                     refreshNotification()
                     saveQueueState()
                     scheduleNextTrackPreload()
+                    maybePrefetchVkMix()
                 } catch (e: Exception) {
                     android.util.Log.e("PlaybackService", "Error in onMediaItemTransition", e)
                 }
@@ -934,8 +958,13 @@ class PlaybackService : MediaLibraryService() {
                     unregisterNetworkCallback()
                     _durationMs.value = player.duration.coerceAtLeast(0)
                     scheduleNextTrackPreload()
+                    maybePrefetchVkMix()
                     if (wasRecovering) {
                         forceRefreshNotification()
+                    }
+                } else if (playbackState == Player.STATE_ENDED) {
+                    if (activeVkMixSettings != null && isNetworkAvailable()) {
+                        appendNextVkMixBatch(advanceToNewTrack = true)
                     }
                 }
             }
@@ -1002,6 +1031,10 @@ class PlaybackService : MediaLibraryService() {
             saveQueueState(sync = true)
             unregisterNetworkCallback()
             _isWaitingForNetwork.value = false
+            fadeJob?.cancel()
+            mixAppendJob?.cancel()
+            upcomingRefreshJob?.cancel()
+            resumePrepareJob?.cancel()
             preloadJob?.cancel()
             errorRecoveryJob?.cancel()
             progressJob?.cancel()
@@ -1038,6 +1071,9 @@ class PlaybackService : MediaLibraryService() {
         }
         bluetoothResumeJob?.cancel()
         fadeJob?.cancel()
+        mixAppendJob?.cancel()
+        upcomingRefreshJob?.cancel()
+        resumePrepareJob?.cancel()
         preloadJob?.cancel()
         errorRecoveryJob?.cancel()
         unregisterNetworkCallback()
@@ -1174,17 +1210,20 @@ class PlaybackService : MediaLibraryService() {
 
         errorRecoveryJob?.cancel()
         errorRecoveryJob = serviceScope.launch(Dispatchers.Main) {
+            val recentlyResumedAfterLongPause = (System.currentTimeMillis() - resumedAfterLongPauseAtMs) < 60_000L
             // 1. При потере интернета НЕ переключаем подряд все треки — ставим на ожидание сети и возобновляем с той же позиции
             if (failedTrack != null && !failedTrack.isLocal && (!isNetworkAvailable() || isNetworkIoError(error))) {
                 if (!isNetworkAvailable()) {
                     waitForNetworkAndResume(curIdx, resumePosMs, failedTrack)
                     return@launch
                 }
-                // Кратковременный сбой на дороге: даём сети 1.5с стабилизироваться и пробуем восстановить текущий трек
-                delay(1500L)
-                if (!isNetworkAvailable()) {
-                    waitForNetworkAndResume(curIdx, resumePosMs, failedTrack)
-                    return@launch
+                if (!recentlyResumedAfterLongPause) {
+                    // Кратковременный сбой на дороге: даём сети 1.5с стабилизироваться и пробуем восстановить текущий трек
+                    delay(1500L)
+                    if (!isNetworkAvailable()) {
+                        waitForNetworkAndResume(curIdx, resumePosMs, failedTrack)
+                        return@launch
+                    }
                 }
             }
 
@@ -1241,14 +1280,32 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    fun playQueue(tracks: List<Track>, startIndex: Int = 0) {
+    fun clearVkMixMode() {
+        mixAppendJob?.cancel()
+        activeVkMixSettings = null
+        _activeVkMixSettingsFlow.value = null
+        try {
+            getSharedPreferences("playback_state_prefs", Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("saved_is_vk_mix", false)
+                .remove("saved_vk_mix_json")
+                .apply()
+        } catch (_: Exception) {}
+    }
+
+    fun playQueue(tracks: List<Track>, startIndex: Int = 0, vkMixSettings: VkMixSettings? = null) {
         if (tracks.isEmpty()) return
         errorRecoveryJob?.cancel()
+        mixAppendJob?.cancel()
+        upcomingRefreshJob?.cancel()
+        resumePrepareJob?.cancel()
         preloadJob?.cancel()
         unregisterNetworkCallback()
         _isWaitingForNetwork.value = false
         consecutiveErrorCount = 0
         lastRefreshedErrorTrackId = null
+        activeVkMixSettings = vkMixSettings
+        _activeVkMixSettingsFlow.value = vkMixSettings
 
         val rawStartIndex = startIndex.coerceIn(0, tracks.lastIndex)
         val requestedTrack = tracks[rawStartIndex]
@@ -1305,6 +1362,7 @@ class PlaybackService : MediaLibraryService() {
         loadArtworkAsync(validTrack)
         updateNotificationLikeButton()
         saveQueueState()
+        maybePrefetchVkMix()
     }
 
     fun buildMediaItem(track: Track, fallbackStreamUrl: String = ""): MediaItem {
@@ -1318,7 +1376,7 @@ class PlaybackService : MediaLibraryService() {
         val uri = when {
             track.isLocal && !track.localFilePath.isNullOrEmpty() -> Uri.parse(track.localFilePath)
             pinnedHlsFile != null -> Uri.fromFile(pinnedHlsFile)
-            isFullyCached && (track.streamUrl.isEmpty() || !isNetworkAvailable()) -> MediaCacheManager.offlineUri(track.fullId)
+            isFullyCached -> MediaCacheManager.offlineUri(track.fullId)
             track.streamUrl.isNotEmpty() -> Uri.parse(track.streamUrl)
             fallbackStreamUrl.isNotEmpty() -> Uri.parse(fallbackStreamUrl)
             track.isCached -> MediaCacheManager.offlineUri(track.fullId)
@@ -1565,11 +1623,15 @@ class PlaybackService : MediaLibraryService() {
         errorRecoveryJob?.cancel()
         unregisterNetworkCallback()
         _isWaitingForNetwork.value = false
+        resumeWithFreshStreamIfNeeded(useFade = true, fadeDurationMs = durationMs)
+    }
+
+    private fun startPlaybackInternal(useFade: Boolean, fadeDurationMs: Long = 150L) {
         if (player.playbackState == Player.STATE_IDLE || player.playerError != null) {
             player.prepare()
         }
         val settings = PlayerSettingsManager.getInstance(this)
-        if (!settings.isSoftFadingEnabled) {
+        if (!useFade || !settings.isSoftFadingEnabled) {
             player.volume = 1.0f
             player.play()
             return
@@ -1579,7 +1641,7 @@ class PlaybackService : MediaLibraryService() {
             player.volume = 0.0f
             player.play()
             val steps = 5
-            val stepDelay = durationMs / steps
+            val stepDelay = fadeDurationMs / steps
             for (i in 1..steps) {
                 delay(stepDelay)
                 player.volume = (i.toFloat() / steps.toFloat()).coerceIn(0.0f, 1.0f)
@@ -1588,8 +1650,140 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
+    private fun resumeWithFreshStreamIfNeeded(useFade: Boolean, fadeDurationMs: Long = 150L) {
+        val pausedDuration = if (lastPausedAtMs > 0L) System.currentTimeMillis() - lastPausedAtMs else 0L
+        val curIdx = player.currentMediaItemIndex
+        val curTrack = currentQueue.getOrNull(curIdx)
+        val cacheManager = MediaCacheManager.getInstance(applicationContext)
+        val isFullyCached = curTrack != null && !curTrack.isLocal && cacheManager.isTrackFullyCached(curTrack.fullId)
+        val hasLowBuffer = player.bufferedPosition <= (player.currentPosition + 6_000L)
+        val needsProactiveRefresh = pausedDuration > LONG_PAUSE_THRESHOLD_MS &&
+            curTrack != null &&
+            !curTrack.isLocal &&
+            !isFullyCached &&
+            curTrack.duration > 0 &&
+            (hasLowBuffer || player.playbackState == Player.STATE_IDLE || player.playerError != null) &&
+            isNetworkAvailable()
+
+        if (!needsProactiveRefresh) {
+            startPlaybackInternal(useFade, fadeDurationMs)
+            return
+        }
+
+        val targetTrack = curTrack!!
+        val resumePosMs = player.currentPosition.coerceAtLeast(0L)
+        resumedAfterLongPauseAtMs = System.currentTimeMillis()
+        lastPausedAtMs = 0L
+
+        resumePrepareJob?.cancel()
+        resumePrepareJob = serviceScope.launch(Dispatchers.Main) {
+            val refreshed = withContext(Dispatchers.IO) {
+                try {
+                    NetworkModule.getVkApiClient(applicationContext).resolveTrack(targetTrack.copy(streamUrl = ""))
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (refreshed != null && !refreshed.isRestricted && refreshed.streamUrl.isNotEmpty() &&
+                player.currentMediaItemIndex == curIdx
+            ) {
+                val updatedList = currentQueue.toMutableList()
+                if (curIdx in updatedList.indices && updatedList[curIdx].fullId == targetTrack.fullId) {
+                    updatedList[curIdx] = refreshed
+                    currentQueue = updatedList
+                    _currentQueueFlow.value = updatedList
+                }
+                player.replaceMediaItem(curIdx, buildMediaItem(refreshed))
+                player.seekTo(curIdx, resumePosMs)
+            }
+            startPlaybackInternal(useFade, fadeDurationMs)
+            refreshUpcomingQueueUrlsAsync()
+        }
+    }
+
+    private fun refreshUpcomingQueueUrlsAsync() {
+        val curIdx = player.currentMediaItemIndex
+        if (curIdx !in currentQueue.indices || !isNetworkAvailable()) return
+        upcomingRefreshJob?.cancel()
+        upcomingRefreshJob = serviceScope.launch(Dispatchers.IO) {
+            val cacheManager = MediaCacheManager.getInstance(applicationContext)
+            val api = NetworkModule.getVkApiClient(applicationContext)
+            for (offset in 1..2) {
+                val targetIdx = curIdx + offset
+                val item = currentQueue.getOrNull(targetIdx) ?: break
+                if (item.isLocal || item.duration <= 0 || cacheManager.isTrackFullyCached(item.fullId)) continue
+                val refreshed = try {
+                    api.resolveTrack(item.copy(streamUrl = ""))
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+                if (refreshed.isRestricted || refreshed.streamUrl.isEmpty()) continue
+                withContext(Dispatchers.Main) {
+                    if (targetIdx in currentQueue.indices &&
+                        currentQueue[targetIdx].fullId == item.fullId &&
+                        targetIdx != player.currentMediaItemIndex
+                    ) {
+                        val updated = currentQueue.toMutableList()
+                        updated[targetIdx] = refreshed
+                        currentQueue = updated
+                        _currentQueueFlow.value = updated
+                        if (targetIdx < player.mediaItemCount) {
+                            player.replaceMediaItem(targetIdx, buildMediaItem(refreshed))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun maybePrefetchVkMix() {
+        val mixSettings = activeVkMixSettings ?: return
+        if (!VkMixSettings.shouldPrefetchNextBatch(currentQueue.size, player.currentMediaItemIndex)) return
+        if (mixAppendJob?.isActive == true || !isNetworkAvailable()) return
+        appendNextVkMixBatch(advanceToNewTrack = false, explicitSettings = mixSettings)
+    }
+
+    private fun appendNextVkMixBatch(
+        advanceToNewTrack: Boolean,
+        explicitSettings: VkMixSettings? = null
+    ) {
+        val mixSettings = explicitSettings ?: activeVkMixSettings ?: return
+        if (mixAppendJob?.isActive == true) {
+            return
+        }
+        mixAppendJob = serviceScope.launch(Dispatchers.IO) {
+            try {
+                val newTracks = NetworkModule.getVkApiClient(applicationContext).getStreamMixAudios(
+                    mixId = mixSettings.mixId,
+                    entityId = mixSettings.entityId,
+                    selectedOptions = mixSettings.selectedOptions,
+                    append = true,
+                    count = 5
+                )
+                if (newTracks.isEmpty()) return@launch
+                withContext(Dispatchers.Main) {
+                    if (activeVkMixSettings == null) return@withContext
+                    val sizeBefore = currentQueue.size
+                    appendQueueItems(newTracks)
+                    if (advanceToNewTrack && player.hasNextMediaItem()) {
+                        player.seekToNextMediaItem()
+                        player.prepare()
+                        player.play()
+                    } else if (advanceToNewTrack && currentQueue.size > sizeBefore) {
+                        player.seekTo(sizeBefore, 0L)
+                        player.prepare()
+                        player.play()
+                    }
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("PlaybackService", "Failed to load next VK Mix batch", e)
+            }
+        }
+    }
+
     fun softPause(durationMs: Long = 150L) {
         unregisterNetworkCallback()
+        resumePrepareJob?.cancel()
         _isWaitingForNetwork.value = false
         val settings = PlayerSettingsManager.getInstance(this)
         if (!settings.isSoftFadingEnabled) {
@@ -1621,6 +1815,8 @@ class PlaybackService : MediaLibraryService() {
                 player.prepare()
                 player.play()
             }
+        } else if (activeVkMixSettings != null) {
+            appendNextVkMixBatch(advanceToNewTrack = true)
         }
     }
 
@@ -1894,11 +2090,14 @@ class PlaybackService : MediaLibraryService() {
                         jsonArray.put(obj)
                     }
 
+                    val mixSnapshot = activeVkMixSettings
                     val prefs = getSharedPreferences("playback_state_prefs", Context.MODE_PRIVATE)
                     val editor = prefs.edit()
                         .putString("saved_queue_json", jsonArray.toString())
                         .putInt("saved_queue_index", relativeSavedIndex)
                         .putLong("saved_position_ms", currentPos)
+                        .putBoolean("saved_is_vk_mix", mixSnapshot != null)
+                        .putString("saved_vk_mix_json", serializeVkMixSettings(mixSnapshot))
                     if (sync) editor.commit() else editor.apply()
                 } catch (e: Exception) {
                     android.util.Log.e("PlaybackService", "Error serializing queue state", e)
@@ -2003,18 +2202,30 @@ class PlaybackService : MediaLibraryService() {
                 if (restored.isEmpty()) return@launch
                 val savedIndex = prefs.getInt("saved_queue_index", 0).coerceIn(0, restored.lastIndex)
                 val savedPos = prefs.getLong("saved_position_ms", 0L).coerceAtLeast(0L)
+                val isVkMixSaved = prefs.getBoolean("saved_is_vk_mix", false)
+                val restoredMixSettings = if (isVkMixSaved) {
+                    deserializeVkMixSettings(prefs.getString("saved_vk_mix_json", null)) ?: VkMixSettings()
+                } else {
+                    null
+                }
 
-                // Обновляем streamUrl текущего VK-трека только если есть сеть и трек не закеширован оффлайн
+                // Обновляем streamUrl текущего и следующего VK-трека, если есть сеть и трек не в локальном кеше
+                val cacheManager = MediaCacheManager.getInstance(applicationContext)
                 var current = restored[savedIndex]
-                if (!current.isLocal && !current.isCached && current.duration > 0 && isNetworkAvailable()) {
-                    val refreshed = try {
-                        NetworkModule.getVkApiClient(applicationContext).resolveTrack(current.copy(streamUrl = ""))
-                    } catch (_: Exception) {
-                        null
-                    }
-                    if (refreshed != null && refreshed.streamUrl.isNotEmpty()) {
-                        current = refreshed
-                        restored[savedIndex] = refreshed
+                for (offset in 0..1) {
+                    val idxToRefresh = savedIndex + offset
+                    if (idxToRefresh !in restored.indices) break
+                    val item = restored[idxToRefresh]
+                    if (!item.isLocal && !cacheManager.isTrackFullyCached(item.fullId) && item.duration > 0 && isNetworkAvailable()) {
+                        val refreshed = try {
+                            NetworkModule.getVkApiClient(applicationContext).resolveTrack(item.copy(streamUrl = ""))
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (refreshed != null && refreshed.streamUrl.isNotEmpty()) {
+                            restored[idxToRefresh] = refreshed
+                            if (idxToRefresh == savedIndex) current = refreshed
+                        }
                     }
                 }
 
@@ -2029,6 +2240,8 @@ class PlaybackService : MediaLibraryService() {
                     // Если пользователь уже запустил новую очередь за время фонового чтения — не перезаписываем
                     if (currentQueue.isNotEmpty()) return@withContext
 
+                    activeVkMixSettings = restoredMixSettings
+                    _activeVkMixSettingsFlow.value = restoredMixSettings
                     currentQueue = playableRestored
                     _currentQueueFlow.value = playableRestored
 
@@ -2042,6 +2255,9 @@ class PlaybackService : MediaLibraryService() {
                     _durationMs.value = (finalCurrent.duration.toLong() * 1000L).coerceAtLeast(0)
                     loadArtworkAsync(finalCurrent)
                     updateNotificationLikeButton()
+                    if (restoredMixSettings != null) {
+                        maybePrefetchVkMix()
+                    }
                 }
             } catch (e: Exception) {
                 android.util.Log.e("PlaybackService", "Error restoring saved queue", e)
@@ -2049,7 +2265,55 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
+    private fun serializeVkMixSettings(settings: VkMixSettings?): String? {
+        if (settings == null) return null
+        return try {
+            val optsObj = JSONObject()
+            settings.selectedOptions.forEach { (k, v) -> optsObj.put(k, v) }
+            val labelsObj = JSONObject()
+            settings.selectedLabels.forEach { (k, v) -> labelsObj.put(k, v) }
+            JSONObject().apply {
+                put("mixId", settings.mixId)
+                put("entityId", settings.entityId ?: "")
+                put("options", optsObj)
+                put("labels", labelsObj)
+            }.toString()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun deserializeVkMixSettings(raw: String?): VkMixSettings? {
+        if (raw.isNullOrBlank()) return null
+        return try {
+            val obj = JSONObject(raw)
+            val mixId = obj.optString("mixId", VkMixSettings.DEFAULT_MIX_ID).ifBlank { VkMixSettings.DEFAULT_MIX_ID }
+            val entityId = obj.optString("entityId", "").takeIf { it.isNotBlank() }
+            val optsObj = obj.optJSONObject("options")
+            val labelsObj = obj.optJSONObject("labels")
+            val opts = LinkedHashMap<String, String>()
+            val labels = LinkedHashMap<String, String>()
+            optsObj?.keys()?.forEach { k ->
+                val v = optsObj.optString(k, "")
+                if (k.isNotBlank() && v.isNotBlank()) opts[k] = v
+            }
+            labelsObj?.keys()?.forEach { k ->
+                val v = labelsObj.optString(k, "")
+                if (k.isNotBlank() && v.isNotBlank()) labels[k] = v
+            }
+            VkMixSettings(
+                mixId = mixId,
+                entityId = entityId,
+                selectedOptions = opts,
+                selectedLabels = labels
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     companion object {
+        private const val LONG_PAUSE_THRESHOLD_MS = 15L * 60L * 1000L
         const val ACTION_TOGGLE_LIKE = "ACTION_TOGGLE_LIKE"
         const val ACTION_OPEN_PLAYER = "com.vktracks.player.ACTION_OPEN_PLAYER"
         const val EXTRA_OPEN_FULL_PLAYER = "extra_open_full_player"
@@ -2124,5 +2388,8 @@ class PlaybackService : MediaLibraryService() {
 
         private val _isWaitingForNetwork = MutableStateFlow(false)
         val isWaitingForNetwork: StateFlow<Boolean> = _isWaitingForNetwork.asStateFlow()
+
+        private val _activeVkMixSettingsFlow = MutableStateFlow<VkMixSettings?>(null)
+        val activeVkMixSettingsFlow: StateFlow<VkMixSettings?> = _activeVkMixSettingsFlow.asStateFlow()
     }
 }

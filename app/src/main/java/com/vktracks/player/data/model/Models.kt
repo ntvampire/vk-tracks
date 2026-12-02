@@ -268,6 +268,12 @@ data class VkMixSettings(
             }
         }
 
+        /** Проверяет, пора ли подгружать следующую порцию треков VK Mix. */
+        fun shouldPrefetchNextBatch(queueSize: Int, currentIndex: Int, threshold: Int = 3): Boolean {
+            if (queueSize <= 0 || currentIndex < 0 || currentIndex >= queueSize) return false
+            return (queueSize - 1 - currentIndex) <= threshold
+        }
+
         private fun escapeJsonString(value: String): String {
             val sb = StringBuilder(value.length)
             for (ch in value) {

@@ -119,10 +119,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _mixSettingsError = MutableStateFlow<String?>(null)
     val mixSettingsError: StateFlow<String?> = _mixSettingsError.asStateFlow()
 
-    @Volatile
-    private var isVkMixQueueActive: Boolean = false
-    private var mixAppendJob: Job? = null
-
     private val playlistTracksCache = ConcurrentHashMap<String, List<Track>>()
 
     private val _selectedPlaylist = MutableStateFlow<Playlist?>(null)
@@ -460,6 +456,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        // Синхронизация восстановленных настроек VK Mix из сервиса (при перезапуске приложения)
+        viewModelScope.launch {
+            PlaybackService.activeVkMixSettingsFlow.collect { restored ->
+                if (restored != null && _vkMixSettings.value.selectedOptions.isEmpty() && restored.selectedOptions.isNotEmpty()) {
+                    _vkMixSettings.value = restored
+                }
+            }
+        }
+
         // Предзагрузка сохраненных обложек из базы данных Room в память для мгновенного показа в списках
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -480,7 +485,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (track.fullId != lastLyricsTrackId) {
                         lastLyricsTrackId = track.fullId
                         loadLyrics(track)
-                        maybeAppendVkMixTracks(track)
                     }
                     if (!track.coverUrl.isNullOrEmpty() && _resolvedCovers.value[track.fullId] != track.coverUrl) {
                         _resolvedCovers.update { it + (track.fullId to track.coverUrl) }
@@ -580,8 +584,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         libraryPreloadJob?.cancel()
         searchJob?.cancel()
         radioMetadataJob?.cancel()
-        mixAppendJob?.cancel()
-        isVkMixQueueActive = false
+        PlaybackService.instance?.clearVkMixMode()
         studio21WebSocket?.close(1000, "Logout")
         studio21WebSocket = null
 
@@ -865,8 +868,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun playVkMix(settings: VkMixSettings = _vkMixSettings.value) {
         radioMetadataJob?.cancel()
-        mixAppendJob?.cancel()
-        isVkMixQueueActive = false
         studio21WebSocket?.close(1000, "Switch to mix")
         studio21WebSocket = null
 
@@ -876,10 +877,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val tracks = apiClient.getPersonalRadio(settings)
                 if (tracks.isNotEmpty()) {
                     _radioTracks.value = tracks
-                    playTrack(tracks.first(), tracks, keepVkMixActive = true)
-                    if (tracks.size <= 6) {
-                        appendVkMixBatchAsync(settings)
-                    }
+                    playTrack(tracks.first(), tracks, vkMixSettings = settings)
                 } else {
                     val msg = if (settings.selectedOptions.isNotEmpty()) {
                         "VK Mix не вернул треки для выбранных настроек"
@@ -897,42 +895,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun maybeAppendVkMixTracks(currentTrack: Track) {
-        if (!isVkMixQueueActive || mixAppendJob?.isActive == true) return
-        val queue = PlaybackService.currentQueueFlow.value
-        if (queue.isEmpty()) return
-        val idx = queue.indexOfFirst { it.fullId == currentTrack.fullId }
-        if (idx >= 0 && (queue.size - 1 - idx) <= 3) {
-            appendVkMixBatchAsync(_vkMixSettings.value)
-        }
-    }
-
-    private fun appendVkMixBatchAsync(settings: VkMixSettings) {
-        if (mixAppendJob?.isActive == true) return
-        mixAppendJob = viewModelScope.launch {
-            try {
-                val moreTracks = apiClient.getStreamMixAudios(
-                    mixId = settings.mixId,
-                    entityId = settings.entityId,
-                    selectedOptions = settings.selectedOptions,
-                    append = true,
-                    count = 5
-                )
-                if (moreTracks.isNotEmpty() && isVkMixQueueActive) {
-                    ensurePlaybackService { service ->
-                        service.appendQueueItems(moreTracks)
-                    }
-                }
-            } catch (e: Exception) {
-                Log.w("MainViewModel", "Failed to append VK mix tracks", e)
-            }
-        }
-    }
-
     fun playRadio(station: RadioStation) {
         radioMetadataJob?.cancel()
-        mixAppendJob?.cancel()
-        isVkMixQueueActive = false
         studio21WebSocket?.close(1000, "Switch radio")
         studio21WebSocket = null
 
@@ -1563,14 +1527,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun playTrack(track: Track, queue: List<Track>, keepVkMixActive: Boolean = false) {
+    fun playTrack(track: Track, queue: List<Track>, vkMixSettings: VkMixSettings? = null) {
         radioMetadataJob?.cancel()
-        if (!keepVkMixActive) {
-            mixAppendJob?.cancel()
-            isVkMixQueueActive = false
-        } else {
-            isVkMixQueueActive = true
-        }
         studio21WebSocket?.close(1000, "Normal track")
         studio21WebSocket = null
         if (track.isRestricted && !track.isLocal) {
@@ -1604,7 +1562,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             // Моментальный запуск воспроизведения без задержек
             ensurePlaybackService { service ->
-                service.playQueue(updatedQueue, index)
+                service.playQueue(updatedQueue, index, vkMixSettings = vkMixSettings)
             }
 
             // Фоновое разрешение и сохранение обложки для текущего трека (если ещё не загружена)

@@ -1,8 +1,8 @@
 {
-    "versionCode":  75,
-    "versionName":  "1.2.2",
-    "downloadUrl":  "https://github.com/ntvampire/vk-tracks/releases/download/v1.2.2/VK-Tracks-1.2.2.apk",
-    "mirrorUrl":  "https://ntvampire.github.io/vk-tracks/VK-Tracks-1.2.2.apk",
-    "sha256":  "4c25da8657ec4d676683a4c41080b0d3ed25ea00818f5c85e4401c831e6e00be",
-    "changelog":  "Стабилизирован сетевой буфер воспроизведения (6 быстрых повторов при микросбоях, приоритет буфера по времени и таймауты 8/15с) и удержание баннера плеера в шторке уведомлений при обрывах и восстановлении сети."
+    "versionCode":  76,
+    "versionName":  "1.2.3",
+    "downloadUrl":  "https://github.com/ntvampire/vk-tracks/releases/download/v1.2.3/VK-Tracks-1.2.3.apk",
+    "mirrorUrl":  "https://ntvampire.github.io/vk-tracks/VK-Tracks-1.2.3.apk",
+    "sha256":  "4b323113f5587d90123d709d05c14456f26ddb92ecfd589c0966366b45496653",
+    "changelog":  "Исправлено автопродолжение VK Mix после перезапуска и по кнопке «Вперёд» на последнем треке (сохранение и восстановление режима и настроек микса в PlaybackService), а также бесшовное возобновление воспроизведения после долгой паузы в авто."
 }

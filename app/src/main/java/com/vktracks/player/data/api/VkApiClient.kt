@@ -973,7 +973,11 @@ class VkApiClient(
             } else {
                 "${track.ownerId}_${track.id}"
             }
-            val json = callVkApi("audio.getById", mapOf("audios" to audiosParam))
+            var json = callVkApi("audio.getById", mapOf("audios" to audiosParam))
+            if (json == null) {
+                kotlinx.coroutines.delay(350L)
+                json = callVkApi("audio.getById", mapOf("audios" to audiosParam))
+            }
             val responseArray = json?.optJSONArray("response")
             val item = responseArray?.optJSONObject(0)
                 ?: json?.optJSONObject("response")?.optJSONArray("items")?.optJSONObject(0)

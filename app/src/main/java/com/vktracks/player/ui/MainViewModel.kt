@@ -543,7 +543,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val context = getApplication<Application>()
         try {
             val intent = Intent(context, PlaybackService::class.java)
-            ContextCompat.startForegroundService(context, intent)
+            try {
+                context.startService(intent)
+            } catch (_: IllegalStateException) {
+                ContextCompat.startForegroundService(context, intent)
+            }
         } catch (e: Exception) {
             android.util.Log.e("MainViewModel", "Failed to start PlaybackService", e)
         }

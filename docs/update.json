@@ -1,8 +1,8 @@
 {
-    "versionCode":  76,
-    "versionName":  "1.2.3",
-    "downloadUrl":  "https://github.com/ntvampire/vk-tracks/releases/download/v1.2.3/VK-Tracks-1.2.3.apk",
-    "mirrorUrl":  "https://ntvampire.github.io/vk-tracks/VK-Tracks-1.2.3.apk",
-    "sha256":  "4b323113f5587d90123d709d05c14456f26ddb92ecfd589c0966366b45496653",
-    "changelog":  "Исправлено автопродолжение VK Mix после перезапуска и по кнопке «Вперёд» на последнем треке (сохранение и восстановление режима и настроек микса в PlaybackService), а также бесшовное возобновление воспроизведения после долгой паузы в авто."
+    "versionCode":  77,
+    "versionName":  "1.2.4",
+    "downloadUrl":  "https://github.com/ntvampire/vk-tracks/releases/download/v1.2.4/VK-Tracks-1.2.4.apk",
+    "mirrorUrl":  "https://ntvampire.github.io/vk-tracks/VK-Tracks-1.2.4.apk",
+    "sha256":  "31ab5b2ef1f9add1a77aa390f917254b6cbd1ac5766c87a8059b619cf759d3cf",
+    "changelog":  "Повышена стабильность воспроизведения в авто: защита от ForegroundServiceDidNotStartInTimeException и фоновых исключений, стабилизация автовозобновления по Bluetooth без гонок, повторное обновление ссылок при сбоях и сбор отчётов о сбоях в настройках."
 }

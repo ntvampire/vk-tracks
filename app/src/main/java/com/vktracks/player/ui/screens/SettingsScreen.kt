@@ -9,8 +9,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -21,12 +23,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.vktracks.player.BuildConfig
+import com.vktracks.player.VKTracksApp
 import com.vktracks.player.audio.EqualizerPreset
 import com.vktracks.player.audio.EqualizerPresets
 import com.vktracks.player.data.api.VkAuthManager
@@ -578,6 +583,49 @@ fun SettingsScreen(
 
             // О приложении и обновления
             item {
+                val clipboardManager = LocalClipboardManager.current
+                var crashLog by remember { mutableStateOf(VKTracksApp.getLastCrashLog(context)) }
+                var showCrashDialog by remember { mutableStateOf(false) }
+
+                if (showCrashDialog && crashLog != null) {
+                    AlertDialog(
+                        onDismissRequest = { showCrashDialog = false },
+                        title = { Text("Отчёт о последнем сбое", fontWeight = FontWeight.Bold) },
+                        text = {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 320.dp)
+                                    .verticalScroll(rememberScrollState())
+                            ) {
+                                Text(
+                                    text = crashLog ?: "",
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                crashLog?.let { clipboardManager.setText(AnnotatedString(it)) }
+                                Toast.makeText(context, "Лог скопирован", Toast.LENGTH_SHORT).show()
+                            }) {
+                                Text("Скопировать", color = AppleRed)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = {
+                                VKTracksApp.clearLastCrashLog(context)
+                                crashLog = null
+                                showCrashDialog = false
+                            }) {
+                                Text("Очистить")
+                            }
+                        }
+                    )
+                }
+
                 Spacer(modifier = Modifier.height(20.dp))
                 SettingsHeader("О ПРИЛОЖЕНИИ")
                 SettingsCard {
@@ -587,6 +635,15 @@ fun SettingsScreen(
                         subtitle = "Версия v${BuildConfig.VERSION_NAME} (Сборка ${BuildConfig.VERSION_CODE})",
                         onClick = onCheckUpdateClick
                     )
+                    if (crashLog != null) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                        SettingsItem(
+                            icon = Icons.Default.BugReport,
+                            title = "Отчёт о последнем сбое",
+                            subtitle = "Нажмите для просмотра и копирования стека ошибки",
+                            onClick = { showCrashDialog = true }
+                        )
+                    }
                 }
             }
 
